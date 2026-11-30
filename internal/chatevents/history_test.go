@@ -305,3 +305,94 @@ func TestTranscriptDropsBridgeTurnMarkers(t *testing.T) {
 		t.Errorf("human prose was rewritten: %q", tr)
 	}
 }
+
+// A thread opened months ago is still the thing a reply in it is about, so the root has to survive a tight
+// budget. The first version of this function cut the front of the finished string, which deleted the root
+// and the oldest turns with no sign anything had gone missing.
+func TestTranscriptKeepsThreadRootWhenBudgetIsTight(t *testing.T) {
+	now := time.Now()
+	c := Context{
+		Root: &Message{Text: "can we get java minecraft running on a laptop?", DisplayName: "Amy Beech", CreateTime: now.Add(-72 * time.Hour)},
+	}
+	for i := 0; i < 12; i++ {
+		c.Messages = append(c.Messages, Message{
+			Text:        strings.Repeat("y", 300),
+			DisplayName: "person",
+			CreateTime:  now.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	tr := c.Transcript(20, 1000)
+	if !strings.Contains(tr, "java minecraft running on a laptop") {
+		t.Fatalf("the root was cut to fit the budget: %q", tr)
+	}
+	if !strings.Contains(tr, "not shown") {
+		t.Fatalf("a window that dropped messages does not say so: %q", tr)
+	}
+	if len(tr) > 1000 {
+		t.Fatalf("transcript %d chars, over the 1000 budget", len(tr))
+	}
+}
+
+// The newest line is the one being replied to; when the budget cannot hold everything, it goes first.
+func TestTranscriptDropsTheOldestKeepsTheNewest(t *testing.T) {
+	now := time.Now()
+	c := Context{}
+	for i := 0; i < 6; i++ {
+		c.Messages = append(c.Messages, Message{
+			Text:        strings.Repeat("x", 400),
+			DisplayName: "person",
+			CreateTime:  now.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	c.Messages[5].Text = "the message being answered"
+	tr := c.Transcript(20, 500)
+	if !strings.Contains(tr, "the message being answered") {
+		t.Fatalf("newest message dropped: %q", tr)
+	}
+	if n := len(strings.Split(strings.TrimSuffix(tr, "\n"), "\n")); n > 3 {
+		t.Fatalf("expected the marker plus at most two lines, got %d: %q", n, tr)
+	}
+}
+
+// A mid-word clip reads like a glitch, and the reader has no way to know they are holding half a claim.
+func TestTranscriptClipsAtAWordBoundary(t *testing.T) {
+	t.Setenv("PI_CHAT_HISTORY_MESSAGE_CHARS", "200")
+	long := "The context you've missed here isn't about our Minecraft server but about this image. " +
+		"Augie has a desktop not a laptop, our only laptops are Macs, Bedrock can run but its complicated " +
+		"I'm not sure what to answer."
+	ts := time.Now().UTC().Truncate(time.Minute)
+	tr := renderLine(Message{Text: long, DisplayName: "Ed", CreateTime: ts})
+	if !strings.HasSuffix(tr, "…") {
+		t.Fatalf("a long message reached the window unclipped: %q", tr)
+	}
+	// The line is "[hh:mm] Ed: <clip>…"; find where the clip sits in the original and require that the next
+	// character there was a space, which is what "cut at a word boundary" means.
+	prefix := "[" + ts.Format("15:04") + "] Ed: "
+	clip := strings.TrimSuffix(strings.TrimPrefix(tr, prefix), "…")
+	if !strings.HasPrefix(long, clip) {
+		t.Fatalf("clip is not a prefix of the message: %q", tr)
+	}
+	if next := long[len(clip)]; next != ' ' {
+		t.Fatalf("clip cut mid-word, next char %q after %q", next, clip[len(clip)-12:])
+	}
+	if len(clip) < 150 || len(clip) > 200 {
+		t.Fatalf("clip length %d, want within the 200 cap and not far under it", len(clip))
+	}
+}
+
+// The cap is env-configurable because widening a room's window should be a config change, not a rebuild.
+func TestTranscriptMessageCharCapDefault(t *testing.T) {
+	t.Setenv("PI_CHAT_HISTORY_MESSAGE_CHARS", "")
+	if got := messageCharCap(); got != 1200 {
+		t.Fatalf("default cap %d, want 1200", got)
+	}
+	t.Setenv("PI_CHAT_HISTORY_MESSAGE_CHARS", "3000")
+	if got := messageCharCap(); got != 3000 {
+		t.Fatalf("cap after override %d, want 3000", got)
+	}
+	// Below the floor is treated as unset: a window that shows 10 characters per message is not context.
+	t.Setenv("PI_CHAT_HISTORY_MESSAGE_CHARS", "20")
+	if got := messageCharCap(); got != 1200 {
+		t.Fatalf("cap under floor %d, want 1200", got)
+	}
+}

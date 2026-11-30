@@ -38,6 +38,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,33 +85,107 @@ type Context struct {
 	ReadAt time.Time
 }
 
-// Transcript renders the window for the classifier: short, ordered, attributed, one line each.
-// Names come from Chat's own displayName, so the model can tell who is talking without being handed
-// anyone's email address.
+// Transcript renders the window: short, ordered, attributed, one line each. Two readers depend on it - the
+// reply classifier and Pi itself, via "conversation in this room so far" - so the two ways it can fail are a
+// small model timing out and an agent answering a question it only got half of.
+//
+// Budget is spent from the newest backwards, with the thread root always kept. Newest-first is what keeps a
+// 400ms classification inside its timeout. Keeping the root is what makes a reply in a months-old thread
+// answerable (spaces/qi7VbgAAAAE/threads/3fbZOFDt3zI has a 2026-11-23 root under a 2026-11-26 message), and
+// it is the half an earlier version got wrong: it cut the front of the finished string, which deleted the
+// root and the oldest turns without leaving any sign something had been removed.
 func (c Context) Transcript(limit int, maxChars int) string {
-	var b strings.Builder
 	msgs := c.Messages
 	if limit > 0 && len(msgs) > limit {
 		msgs = msgs[len(msgs)-limit:]
 	}
-	if c.Root != nil && (limit == 0 || len(msgs) == 0 || msgs[0].Name != c.Root.Name) {
-		writeLine(&b, *c.Root)
-		b.WriteString("…\n")
+	// The root is only redundant when it is literally the first line of the window. An unset Name on either
+	// side is not a match, so a root fetched by thread name survives even in a window whose first message has
+	// no name yet.
+	var head []string
+	if c.Root != nil && (len(msgs) == 0 || c.Root.Name == "" || msgs[0].Name != c.Root.Name) {
+		head = append(head, renderLine(*c.Root), "…")
 	}
+	body := make([]string, 0, len(msgs))
 	for _, m := range msgs {
-		writeLine(&b, m)
+		body = append(body, renderLine(m))
 	}
-	out := b.String()
-	if maxChars > 0 && len(out) > maxChars {
-		out = out[len(out)-maxChars:]
-		if nl := strings.IndexByte(out, '\n'); nl >= 0 && nl < len(out)-1 {
-			out = out[nl+1:]
+	if maxChars <= 0 {
+		return joinAll(head, body)
+	}
+
+	budget := maxChars
+	for _, l := range head {
+		budget -= len(l) + 1
+	}
+	kept := 0
+	for i := len(body) - 1; i >= 0; i-- {
+		cost := len(body[i]) + 1
+		if kept > 0 && budget-cost < 0 {
+			break
 		}
+		// The newest line is kept even when it alone is over budget: a window that renders as nothing is
+		// worse than one that runs a little long.
+		budget -= cost
+		kept++
 	}
-	return out
+	tail := body[len(body)-kept:]
+	// The "not shown" marker is part of the output, so it is paid for here: while the window is over budget,
+	// drop the oldest kept line and say so, never going below one message.
+	for len(renderWindow(head, tail, len(body)-len(tail))) > maxChars && len(tail) > 1 {
+		tail = tail[1:]
+	}
+	return renderWindow(head, tail, len(body)-len(tail))
 }
 
-func writeLine(b *strings.Builder, m Message) {
+// renderWindow assembles head (the root, when it is not already in the window), an optional note about what
+// was dropped, and the kept tail lines.
+func renderWindow(head, tail []string, dropped int) string {
+	lines := make([]string, 0, len(head)+1+len(tail))
+	lines = append(lines, head...)
+	if dropped > 0 {
+		lines = append(lines, notShownMarker(dropped))
+	}
+	lines = append(lines, tail...)
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func notShownMarker(dropped int) string {
+	plural := "s"
+	if dropped == 1 {
+		plural = ""
+	}
+	return fmt.Sprintf("… %d earlier message%s not shown …", dropped, plural)
+}
+
+func joinAll(head, tail []string) string {
+	lines := make([]string, 0, len(head)+len(tail))
+	lines = append(lines, head...)
+	lines = append(lines, tail...)
+	if len(lines) == 0 {
+		return ""
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+// messageCharCap bounds one transcript line. It was 200, which cuts sentences mid-word and loses the clause
+// an answer turns on - and loses it silently, so the agent never knows to ask. Env-configurable because a
+// room that runs long is a config change, not a rebuild.
+func messageCharCap() int {
+	if v := os.Getenv("PI_CHAT_HISTORY_MESSAGE_CHARS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 200 {
+			return n
+		}
+	}
+	return 1200
+}
+
+// renderLine formats one message as a transcript line.
+func renderLine(m Message) string {
+	var b strings.Builder
 	who := m.DisplayName
 	if who == "" {
 		who = m.Sender
@@ -122,10 +197,17 @@ func writeLine(b *strings.Builder, m Message) {
 	// A bridge notice in the window is machine text. Stripping its marker here is what keeps the token out
 	// of both the classifier transcript and Pi's prompt, without touching anything a person typed.
 	text := chatid.Strip(strings.Join(strings.Fields(m.Text), " "))
-	if len(text) > 200 {
-		text = text[:200] + "…"
+	if n := messageCharCap(); len(text) > n {
+		// Cut at a word boundary when one survives inside the cap. A mid-word clip reads like a glitch and
+		// makes the reader unsure whether they are holding a truncated claim; "…" after a word says it plainly.
+		cut := text[:n]
+		if sp := strings.LastIndexByte(cut, ' '); sp > n/2 {
+			cut = cut[:sp]
+		}
+		text = cut + "…"
 	}
-	fmt.Fprintf(b, "[%s] %s: %s\n", when, who, text)
+	fmt.Fprintf(&b, "[%s] %s: %s", when, who, text)
+	return b.String()
 }
 
 // History reads room context under a human OAuth credential, with a small cache: a mention and a gate
