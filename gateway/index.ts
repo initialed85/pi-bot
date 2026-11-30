@@ -44,6 +44,7 @@ import {
   classifyOrigin,
   corroborates,
   decideReason,
+  correctionNeedsHandle,
   duplicateOf,
   looksLikeCorrection,
   resolveCorrection,
@@ -108,6 +109,8 @@ interface Turn {
   /** Pi's label for a machine-injected message (`pi-team-room-pulse`, `schedule-run`, …), kept so the
    *  origin stays auditable. */
   customType?: string;
+  /** Refusals of unthreaded correction wording in this run, so the argument is bounded per turn. */
+  correctionRefusals?: number;
   /** Turn-id fragments this message quoted from a bridge notice, newest run first. */
   refs?: string[];
   turns: number;
@@ -162,6 +165,13 @@ const CORRECTION_MODE: "thread" | "legacy" = process.env.PI_CHAT_CORRECTIONS ===
 const DEDUPE_MS = Number(process.env.PI_CHAT_DEDUPE_MS ?? 300_000);
 /** A held post nobody ever released: kept a day, then marked expired so /chat-outbox stays readable. */
 const HOLD_TTL_MS = Number(process.env.PI_CHAT_HOLD_TTL_MS ?? 24 * 3600_000);
+/**
+ * How many times one run may be refused for correction wording that names no target before the gate stops
+ * arguing. Counted per turn, not per session: the rule exists to make the model pass `corrects:`, and a
+ * session-wide cap would switch it off for the rest of the day after two posts - which is how an optional
+ * `corrects:` stayed unused in the first place. 0 turns the refusal off.
+ */
+const CORRECTION_REFUSAL_CAP = Number(process.env.PI_CHAT_CORRECTION_REFUSALS ?? 2);
 /** How much tool output per turn is scanned for corroborating numbers. */
 const FIGURE_SCAN_CHARS = Number(process.env.PI_CHAT_FIGURE_CHARS ?? 150_000);
 /** How many in-flight tool calls keep their arguments around for the corroboration check. */
@@ -1266,6 +1276,26 @@ export default function activate(pi: ExtensionAPI) {
     }
     out.space = space;
     out.thread = thread;
+    // Refused, not hinted: an optional argument that never gets supplied leaves the correction landing as a
+    // second root assertion in front of a phone, which is the whole behaviour this gate exists to remove.
+    // `legacy` means the before behaviour, so the refusal has to answer to the same switch as the routing:
+    // otherwise the knob documented as "restore the old way" would still be enforcing a new rule.
+    if (CORRECTION_MODE === "thread" && correctionNeedsHandle({ origin, reason: decided.reason, text: input.text, thread, corrects: input.corrects })) {
+      turn!.correctionRefusals = (turn?.correctionRefusals || 0) + 1;
+      if (turn!.correctionRefusals <= CORRECTION_REFUSAL_CAP) {
+        return {
+          ok: false,
+          reason: decided.reason,
+          origin,
+          space,
+          thread,
+          note: decided.note,
+          error:
+            `this reads like a correction of something already said and you did not name what it corrects. Pass \`corrects:\` with the handle the earlier post returned - either the outbox id in its "(id …)" or its Chat message name "spaces/…/messages/…" - or a thread "spaces/…/threads/…", and it lands in that thread instead of opening as a new assertion. The gate stops objecting after ${CORRECTION_REFUSAL_CAP} refusals in one run, so this is not a trap; a correction that is real always knows what it fixes.`,
+        };
+      }
+      out.note = `${decided.note || ""} unthreaded correction wording, allowed through after the refusal cap; it will not thread into what it corrects`.trim();
+    }
     if (decided.reason === "peer") {
       const verdict = checkFigures({ text: input.text, toolTexts: turn ? turnFigures.get(turn.id) || [] : [], mode: PEER_FIGURE_MODE });
       out.figures = { matched: verdict.matched, unverified: verdict.unverified, noFigures: verdict.noFigures };
@@ -1283,11 +1313,12 @@ export default function activate(pi: ExtensionAPI) {
    * per-hour cap, the turn marker and the idempotent client id all live. So this is not a second path to
    * Chat - it is the same path, entered from the other end.
    *
-   * What it now refuses to take on trust is the reason. The 24h audit counted 32 distinct posts to Ed's phone,
-   * 23 of which opened as a correction of something said a median of 15 minutes earlier, and 25 of 36 came
-   * from a turn a peer message or an ambient pulse had started - while every one of them that volunteered a
-   * reason said "manual". Origin is now read from the run, and a machine-origin figure has to be a
-   * measurement from that same run.
+   * What it refuses to take on trust is the reason. In the pinned baseline window (2026-11-29T20:53Z to
+   * 2026-11-30T12:51Z, 36 posts on this session's own transcript) 21 opened with correction wording and none
+   * named what they corrected, 33 of the turns were started by a peer wake or an ambient pulse, and every post
+   * that volunteered a reason said something the run contradicted. Origin is read from the turn, a
+   * machine-origin figure has to come from that turn's tool output, and correction wording with no target is
+   * refused - because a routing argument that is never supplied is not a mechanism.
    */
   pi.registerTool({
     name: "chat_post",
@@ -1399,7 +1430,7 @@ export default function activate(pi: ExtensionAPI) {
                 .join("\n"),
             }
           ],
-          details: { ok: true, id: entry.id, status: "held", reason: gate.reason, origin: gate.origin, holdReason: entry.holdReason },
+          details: { ok: true, id: entry.id, status: "held", reason: gate.reason, origin: gate.origin, holdReason: entry.holdReason, note: gate.note },
         };
       }
       // Wait a little for the bridge's ack, so the tool reports a delivery rather than an intention. The
@@ -1413,14 +1444,14 @@ export default function activate(pi: ExtensionAPI) {
       if (entry.status === "delivered") {
         // The outbox id goes in the visible text, not only in `details`, because it is the handle a later
         // correction has to pass as `corrects:` - and a correction cannot be written without it.
-        return { content: [{ type: "text", text: `Posted to the ${where}. Chat message: ${entry.messageName || "(name not returned)"} (id ${entry.id})` }], details: { ok: true, id: entry.id, messageName: entry.messageName, reason: gate.reason, origin: gate.origin } };
+        return { content: [{ type: "text", text: `Posted to the ${where}. Chat message: ${entry.messageName || "(name not returned)"} (id ${entry.id})` }], details: { ok: true, id: entry.id, messageName: entry.messageName, reason: gate.reason, origin: gate.origin, note: gate.note } };
       }
       if (entry.status === "failed") {
         return { content: [{ type: "text", text: `The bridge will not post this (${where}): ${entry.error || "it gave up after " + entry.attempts + " attempts"}` }], details: { ok: false, id: entry.id, reason: gate.reason, origin: gate.origin } };
       }
       return {
         content: [{ type: "text", text: `Queued for the ${where} (id ${entry.id}) - the bridge has not confirmed the post yet. If it matters that it landed, check later or say it is queued.` }],
-        details: { ok: true, queued: true, id: entry.id, reason: gate.reason, origin: gate.origin },
+        details: { ok: true, queued: true, id: entry.id, reason: gate.reason, origin: gate.origin, note: gate.note },
       };
     },
   });

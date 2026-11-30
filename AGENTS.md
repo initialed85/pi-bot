@@ -62,6 +62,7 @@ them named what it corrected.
 
 `node --experimental-strip-types eval/publish-policy/replay.mjs --since=24h --until=<ISO>` replays a transcript
 through these rules and prints what would have gone out - pin `--until` or the window slides. On the window that
-motivated them it holds 27 of 37 posts and blocks none of the human-origin ones; with the knobs set to the old
-behaviour all 37 go out, so every block is attributable to a rule here. Change a threshold here, in the policy
+motivated them (2026-11-29T20:53Z -> 2026-11-30T12:51Z, 36 posts) it lets 6 through, holds 9 and refuses 21,
+and blocks none of the human-origin ones; with the knobs set to the old
+behaviour all 36 go out, so every block is attributable to a rule here. Change a threshold here, in the policy
 module, and the replay together.

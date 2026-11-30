@@ -16,7 +16,7 @@
 
 import { readFileSync } from "node:fs";
 
-import { checkFigures, classifyOrigin, corroborates, decideReason, duplicateOf, looksLikeCorrection, resolveCorrection } from "../../gateway/publish-policy.ts";
+import { checkFigures, classifyOrigin, correctionNeedsHandle, corroborates, decideReason, duplicateOf, resolveCorrection } from "../../gateway/publish-policy.ts";
 
 const DEFAULT_SESSIONS = "/root/.pi/agent/sessions";
 
@@ -25,21 +25,26 @@ function arg(name, fallback) {
   return hit ? hit.slice(name.length + 3) : fallback;
 }
 
+/** A duration (`24h`) or an absolute ISO start, so a baseline window can be named exactly. */
 function parseSince(text) {
-  const m = /^(\d+(?:\.\d+)?)([smhd])$/.exec((text || "").trim());
-  if (!m) return 24 * 3600_000;
+  const t = (text || "").trim();
+  const iso = Date.parse(t);
+  if (Number.isFinite(iso)) return { absolute: iso };
+  const m = /^(\d+(?:\.\d+)?)([smhd])$/.exec(t);
+  if (!m) return { ms: 24 * 3600_000 };
   const unit = { s: 1000, m: 60_000, h: 3600_000, d: 86_400_000 }[m[2]];
-  return Number(m[1]) * unit;
+  return { ms: Number(m[1]) * unit };
 }
 
 const positional = process.argv.slice(2).find((a) => !a.startsWith("--"));
-const sinceMs = parseSince(arg("since", "24h"));
+const sinceSpec = parseSince(arg("since", "24h"));
 // The window has to be closable, or a documented result drifts every hour it is quoted. `--until=` pins the
 // right edge (an ISO timestamp), so the run behind a number in a doc can be re-created exactly.
 const untilRaw = arg("until", "");
 const until = untilRaw ? Date.parse(untilRaw) : NaN;
 const windowEnd = Number.isFinite(until) ? until : Date.now();
-const cutoff = windowEnd - sinceMs;
+const sinceMs = Number.isFinite(sinceSpec.absolute) ? windowEnd - sinceSpec.absolute : sinceSpec.ms;
+const cutoff = Number.isFinite(sinceSpec.absolute) ? sinceSpec.absolute : windowEnd - sinceSpec.ms;
 const asCsv = process.argv.includes("--csv");
 
 const file = positional || (await findLatestSession());
@@ -122,10 +127,13 @@ function contentText(content) {
 // ---------------------------------------------------------------- replay
 
 const MODE = { figures: arg("figures", "hold"), corrections: arg("corrections", "thread"), dedupeMs: Number(arg("dedupe-ms", 300_000)) };
+const REFUSAL_CAP = Number(arg("correction-refusals", 2));
 const outbox = [];
 const rows = [];
 const counters = { sent: 0, held: 0, refused: 0, duplicate: 0 };
 let unthreadedCount = 0;
+/** Refusals counted per turn (the turn object is the key), exactly as the gateway counts them. */
+const refusalsByTurn = new Map();
 
 for (const turn of turns) {
   const figures = new Set();
@@ -182,7 +190,19 @@ function gate({ turn, args, figures, at }) {
     if (!v.ok) holdReason = v.reason;
   }
   const dupe = !error && !holdReason ? duplicateOf(outbox, { space: targetSpace, text }, at, MODE.dedupeMs) : undefined;
-  const unthreaded = decided.reason !== "correction" && !thread && looksLikeCorrection(text);
+  // The same refusal the gateway applies, cap included, so the replay's "refused" column is the live number.
+  let unthreaded = false;
+  if (!error && MODE.corrections === "thread" && correctionNeedsHandle({ origin: turn.origin, reason: decided.reason, text, thread, corrects: args.corrects })) {
+    const used = refusalsByTurn.get(turn) || 0;
+    if (used < REFUSAL_CAP) {
+      refusalsByTurn.set(turn, used + 1);
+      error = "unthreaded correction wording: pass corrects: with the handle the earlier post returned";
+    } else {
+      unthreaded = true;
+    }
+  } else if (!error && !thread && (text || "").match(/^\s*(?:\*\*|#)?\s*(?:same-day\s+)?(?:final\s+)?(?:second\s+|third\s+)?(?:correction|correcting|retract\w*|retir\w*|amend\w*|addendum|fixing|backing\s+out|closing\s+the\s+loop)/i)) {
+    unthreaded = true;
+  }
   const verdict = error ? "refused" : holdReason ? "held" : dupe ? "duplicate" : "sent";
   if (!error) outbox.push({ id: `replay-${outbox.length}`, space: targetSpace, thread, text, at, status: verdict === "sent" ? "queued" : verdict === "held" ? "held" : "queued" });
   return {
@@ -206,7 +226,7 @@ function gate({ turn, args, figures, at }) {
 const started = new Date(Math.min(...turns.map((t) => t.ts)));
 const ended = new Date(Math.max(...turns.map((t) => t.ts)));
 console.log(`session   ${file}`);
-console.log(`window    ${sinceMs / 3600_000}h  replayed ${started.toISOString()} -> ${ended.toISOString()}${Number.isFinite(until) ? "  (pinned with --until)" : ""}`);
+console.log(`window    ${(sinceMs / 3600_000).toFixed(2)}h  replayed ${started.toISOString()} -> ${ended.toISOString()}${Number.isFinite(until) ? "  (pinned with --until)" : ""}`);
 console.log(`turns     ${turns.length} (${countBy(turns.map((t) => t.origin))})   chat_post calls ${posts}`);
 console.log(`settings  figures=${MODE.figures} corrections=${MODE.corrections} dedupe=${MODE.dedupeMs / 1000}s`);
 console.log("");
@@ -239,7 +259,7 @@ if (asCsv) {
   console.log("verdict totals");
   for (const [k, v] of Object.entries(counters)) console.log(`  ${pad(k, 9)} ${v}`);
   const sentBefore = rows.length;
-  console.log(`reads like a correction with no corrects: ${unthreadedCount} (hinted, not blocked - routing is the model's argument, not a guess from prose)`);
+  console.log(`reads like a correction with no corrects: ${unthreadedCount} allowed after the per-turn refusal cap of ${REFUSAL_CAP} (see "refused" above)`);
   console.log(`\nwould have reached the phone : ${counters.sent} of ${sentBefore}`);
   console.log(`would not have reached it   : ${counters.held + counters.refused + counters.duplicate} (held ${counters.held}, refused ${counters.refused}, duplicate ${counters.duplicate})`);
   const byOrigin = {};

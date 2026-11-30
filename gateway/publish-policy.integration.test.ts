@@ -147,7 +147,7 @@ after(async () => {
 describe("chat_post publish gate", () => {
   it("holds a pulse-origin post whose figure this turn did not measure", async () => {
     await pulseTurn();
-    const r = await post({ space: "spaces/sp1", text: "Correction: 581 warm spends fleet-wide." });
+    const r = await post({ space: "spaces/sp1", text: "581 warm spends fleet-wide over 24h." });
     assert.match(r.text, /Held in the outbox, NOT posted/);
     assert.equal(r.details.status, "held");
     assert.equal(r.details.origin, "pulse");
@@ -229,6 +229,38 @@ describe("chat_post publish gate", () => {
     assert.equal(items[0].text, "9 pods restarted, none of them verified.");
   });
 
+  it("refuses correction wording from a machine turn that names no target, then stops arguing", async () => {
+    // The point of this rule is adoption: 21 of the 36 posts in the pinned window opened like a correction and
+    // not one passed `corrects:`, so an optional argument was a feature that never fired.
+    await pulseTurn();
+    const first = await post({ space: "spaces/sp1", text: "**Correction to my last post: the restart count was wrong.**" });
+    assert.match(first.text, /refused by the publish gate/);
+    assert.match(first.text, /corrects:/);
+    assert.equal(first.details.ok, false);
+    assert.equal((await claimed()).length, 0);
+    const second = await post({ space: "spaces/sp1", text: "**Correction again: it was 3 restarts, not 4.**" });
+    assert.match(second.text, /refused by the publish gate/);
+    // Third one in the same session gets through with a note: the cap exists so a post that merely *sounds*
+    // like a correction cannot be stranded by a regex.
+    const third = await post({ space: "spaces/sp1", text: "**Correction to both: the pods restarted 3 times, not 4.**" });
+    assert.doesNotMatch(third.text, /refused by the publish gate/);
+    assert.match(third.details?.note || "", /unthreaded/, "the note says what the gate gave up enforcing");
+  });
+  it("makes the refusal completable in one call with the handle a post returns", async () => {
+    // The handle `corrects:` asks for has to be visible in the earlier post's own result, or the rule is a
+    // dead end - which is the gap pi-ed's 9a6441a cannot close, since compaction never sees a post id.
+    await humanTurn("post the fleet pin");
+    const original = await post({ space: "spaces/sp1", thread: "spaces/sp1/threads/t88888", text: "Fleet pinned at b464af1." });
+    const id = original.details.id;
+    assert.match(original.text, new RegExp(`\\(id ${id}\\)`), "the result must show the handle");
+    await pulseTurn();
+    const text = `Pin check ${nextMarker()}: the fleet is at 05fe9cc, not b464af1.`;
+    const r = await post({ space: "spaces/sp1", reason: "correction", corrects: id, text });
+    assert.equal(r.details.ok, true, r.text);
+    assert.equal(r.details.reason, "correction");
+    const items = await claimed();
+    assert.equal(items.find((i) => i.text === text)?.thread, "spaces/sp1/threads/t88888", "the correction inherits the corrected post's thread from its outbox id alone");
+  });
   it("overrides a machine turn that claims reason human", async () => {
     await pulseTurn();
     const r = await post({ space: "spaces/sp1", reason: "human", text: "Deploy finished." });

@@ -266,9 +266,11 @@ an auto-resume (`auto-resume-prompt`). A peer- or pulse-origin post is **held** 
 unless a figure in it came from a tool call in that same turn whose input was a live store rather than the
 agent's own transcript. A correction needs `corrects:` and is routed into the thread of the post it corrects.
 `eval/publish-policy/replay.mjs` re-decides a transcript under these rules, calling the same functions rather
-than a copy of them; on the 24h window that motivated them it holds 27 of 37 posts, blocks no human-origin post,
+than a copy of them. On the pinned baseline window (2026-11-29T20:53Z -> 2026-11-30T12:51Z, 36 posts) it lets
+6 through, holds 9, and refuses 21; it blocks no human-origin post,
 and holds nothing when the knobs are set to the old behaviour. A post that reads like a correction without
-naming `corrects:` is hinted at, not blocked; every successful post returns the two handles `corrects:` takes
+naming `corrects:` is refused on a machine-origin turn (twice per run, then allowed with a note); every
+successful post returns the two handles `corrects:` takes
 (the Chat message name and the outbox id), and `turnOrigin` from pi-team-room v0.3.0 is preferred over the
 `customType` sniff when a pod is on it. The outbox is session memory: after a restart a correction can still
 name a `spaces/…/messages/…` or a thread, but not an outbox id that no longer exists.

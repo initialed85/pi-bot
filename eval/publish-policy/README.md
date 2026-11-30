@@ -6,47 +6,63 @@ of argued about.
 
 ```bash
 node --experimental-strip-types eval/publish-policy/replay.mjs [session.jsonl] \
-  [--since=24h] [--until=<ISO>] [--figures=hold|figures-only|off] [--corrections=thread|legacy] \
-  [--dedupe-ms=0] [--csv]
+  [--since=24h|--since=<ISO>] [--until=<ISO>] [--figures=hold|figures-only|off] [--corrections=thread|legacy] \
+  [--correction-refusals=<n>] [--dedupe-ms=0] [--csv]
 ```
 
 With no path it takes the newest file under `/root/.pi/agent/sessions`. The transcript carries everything the
 live gateway sees - the origin of each run (Pi's `customType`, or the bridge's `[pi-chat:…]` marker), each tool
 call with its arguments, each tool result, and each `chat_post` with the arguments it was given - so the gate
 runs on the same input and calls the same functions, not a copy of them. It replays agent-initiated posts only,
-not replies the bridge sent. `--until` pins the right edge: quote a number from this directory without it and
-the window slides an hour every hour.
+not replies the bridge sent.
 
-## The window that motivated it
+`--since` and `--until` both take an ISO timestamp or a duration. A documented number must name a closed
+window: quote one from this directory with a sliding `--since` and it drifts an hour every hour.
+
+## The pinned baseline (2026-11-29T20:53Z -> 2026-11-30T12:51Z)
+
+This is the window the claims came from, and it is fixed so the first fleet-wide window after the roll pairs
+against a row that cannot move:
 
 ```bash
-node --experimental-strip-types eval/publish-policy/replay.mjs --since=24h --until=2026-11-30T13:40:00Z
+node --experimental-strip-types eval/publish-policy/replay.mjs \
+  --since=2026-11-29T20:53:00Z --until=2026-11-30T12:51:00Z
 ```
 
-This session's own transcript, 2026-11-29T13:47Z -> 2026-11-30T13:37Z, 106 turns (peer 54, pulse 36, human 13,
-schedule 2, pane 1) and 37 `chat_post` calls:
+36 `chat_post` calls in 15h58m on this session's own transcript (106 turns: peer 54, pulse 36, human 13,
+schedule 2, pane 1):
 
 | setting | sent | held | refused | duplicate |
 |---|---|---|---|---|
-| gate off (`--figures=off --corrections=legacy --dedupe-ms=0`) | 37 | 0 | 0 | 0 |
-| `--figures=figures-only` | 10 | 27 | 0 | 0 |
-| defaults (`hold`, `thread`, 300 s) | 10 | 27 | 0 | 0 |
+| gate off (`--figures=off --corrections=legacy --dedupe-ms=0 --correction-refusals=0`) | 36 | 0 | 0 | 0 |
+| `--corrections=legacy` (no handle demanded) | 10 | 26 | 0 | 0 |
+| defaults (`hold`, `thread`, 300 s, cap 2) | **6** | 9 | **21** | 0 |
 
-Held by origin: pulse 12/18, peer 15/18, human 0/1. Every post that was held was a machine-origin post carrying
-at least one figure that turn had not measured from a live store; the single human-origin post went through.
+Blocked by origin under the defaults: pulse 13/17, peer 17/18, **human 0/1**. No post is dropped - `refused`
+means the tool call came back with the rule and the handles it needs, `held` means it waits for a human turn.
 
 Where the claims in the 2026-11-30 audit land against this:
 
-- **Reason is self-reported and wrong.** All 37 posts passed a `reason` string. 8 passed the literal `manual`;
-  7 of those were peer- or pulse-origin turns and are now resolved to `peer`, 1 was a real human turn. The other
-  29 passed a sentence of prose where an enum belongs, which the schema now rejects at the boundary.
-- **Corrections open new threads.** 22 of 37 read like a correction (`looksLikeCorrection`), each one a median
-  8 minutes after the post immediately before it, and none passed `corrects:`. They are hinted at, not blocked: routing is the model's argument, and guessing it from prose
-  would strand a correction phrased unusually.
-- **Dedupe.** 0 duplicates in this window: no two bodies were byte-identical. The 21:38Z / 21:39Z pair the
-  audit calls a duplicate differs by three word edits ("Two more"->"Two", "all 4"->"all four"), so exact
-  matching misses it **by design** - similarity matching was explicitly rejected.
-- **581.** The 10:03Z post that published it is *still sent* by the gate, because 581 did appear in a live store
-  that turn; what was wrong was the interpretation, not the sourcing. The retraction of it (10:18Z) is held.
-  The gate blocks figures that were never measured; it cannot tell you a measured figure was read wrongly,
-  which is what `AGENTS.md`'s measurement contract is for.
+- **Reason is self-reported and wrong.** Every post passed a `reason` string; 8 said the literal `manual`, and
+  7 of those ran on a peer- or pulse-started turn. `classifyOrigin` now decides from `turnOrigin` /
+  `customType` / the bridge marker, and prose where an enum belongs is rejected at the schema.
+- **Corrections never named what they corrected: 21 of 36.** They opened with correction wording a median of
+  minutes after the claim they unsaid and passed no `corrects:`, so the thread routing never fired once. It is
+  now refused until a target is named, twice per run and then allowed with a note - the cap is per turn, not
+  per session, because a session-wide cap goes quiet after two posts, which is exactly how the optional
+  argument stayed unused. What is *still* never guessed from prose is which post a correction fixes: the
+  wording only demands that the model say.
+- **Dedupe: 0 in this window, by design.** No two bodies were byte-identical. The 21:38Z / 21:39Z pair the
+  audit calls a duplicate differs by three word edits ("Two more"->"Two", "all 4"->"all four"). Similarity
+  matching was rejected: it would block a reword that is getting closer to the truth, and `corrects:` plus
+  thread routing is what keeps the phone showing one thread.
+- **581.** The 10:03Z post that published it is *still sent* by the gate: 581 did appear in a live tool output
+  that turn, so it was sourced; what was wrong was the interpretation (the number counted this session's own
+  prose, not `cache_warm` events). The gate cannot tell a measured figure was read wrongly - that is what
+  `AGENTS.md`'s measurement contract is for, and it is the boundary worth keeping explicit.
+
+## Reproducing the audit's own row
+
+The 36 sends / 32 distinct / 23-corrections figure the audit reports is counted over a *different* set (all
+sessions in the window, including the bridge's replies) and is not this table's input. When a Sunday fleet
+number is quoted, say which store counted it.

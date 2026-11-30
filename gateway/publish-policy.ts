@@ -295,10 +295,10 @@ export function duplicateOf<T extends DedupeInput>(prior: T[], input: { space: s
 }
 
 /**
- * Wording that means "what I told you earlier was wrong". Detection is only used to *hint*: a correction is
- * routed by the `corrects:` argument, never by guessing from prose, because guessing would strand a real
- * correction that phrases itself unusually. It exists so the tool can say "this reads like a correction and
- * you did not thread it" instead of shipping a second root assertion quietly.
+ * Wording that means "what I told you earlier was wrong". It never *routes* a post - routing is the
+ * `corrects:` argument, and guessing a target from prose would attach a correction to the wrong claim. What
+ * it does now is demand the argument exists: 21 of the 36 posts in the pinned window opened with this wording and
+ * not one named its target, so an optional `corrects:` was a mechanism that never fired.
  */
 const CORRECTION_OPENER =
   /^\s*(?:\*\*|#)?\s*(?:same-day\s+)?(?:final\s+)?(?:second\s+|third\s+)?(?:correction|correcting|retract\w*|retir\w*|amend\w*|addendum|fixing|backing\s+out|closing\s+the\s+loop)/i;
@@ -306,6 +306,20 @@ const CORRECTION_OPENER =
 /** Does this body read like a correction of something already said? */
 export function looksLikeCorrection(text: string): boolean {
   return CORRECTION_OPENER.test(text || "");
+}
+
+/**
+ * A machine-origin post that reads like a correction, with nothing named as its target: refused, so the
+ * model supplies `corrects:` and the correction lands in the thread of the claim it unsays instead of opening
+ * as a second root assertion in front of a phone. Bounded per turn by the caller (default 2 refusals), so a
+ * post that merely *sounds* like a correction still gets out; a human-asked turn is never argued with, and a
+ * post that declares `reason: correction` is handled by `resolveCorrection` instead.
+ */
+export function correctionNeedsHandle(input: { origin: Origin; reason: Reason; text: string; thread?: string; corrects?: string }): boolean {
+  if (input.reason === "correction") return false;
+  if (input.thread || (input.corrects || "").trim()) return false;
+  if (!looksLikeCorrection(input.text)) return false;
+  return input.origin === "peer" || input.origin === "pulse" || input.origin === "schedule" || input.origin === "resume";
 }
 
 export interface CorrectionSource {

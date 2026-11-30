@@ -11,6 +11,7 @@ import {
   classifyOrigin,
   corroborates,
   decideReason,
+  correctionNeedsHandle,
   duplicateOf,
   figuresOf,
   looksLikeCorrection,
@@ -189,6 +190,20 @@ describe("resolveCorrection", () => {
   it("rejects a malformed thread", () => {
     const v = resolveCorrection({ space: "spaces/X", thread: "not-a-thread", outbox, mode: "thread" });
     assert.equal(v.ok, false);
+  });
+  it("demands a handle from correction wording on a machine turn", () => {
+    const text = "**Correction to my last post: the restart count was wrong.**";
+    assert.equal(correctionNeedsHandle({ origin: "pulse", reason: "peer", text }), true);
+    assert.equal(correctionNeedsHandle({ origin: "peer", reason: "peer", text }), true);
+    assert.equal(correctionNeedsHandle({ origin: "schedule", reason: "schedule", text }), true);
+    assert.equal(correctionNeedsHandle({ origin: "resume", reason: "peer", text }), true);
+    // A human-asked turn is not argued with; it is allowed to sound like a correction.
+    assert.equal(correctionNeedsHandle({ origin: "human", reason: "human", text }), false);
+    // Anything that already carries a route, or declares itself a correction (resolveCorrection's job), is not.
+    assert.equal(correctionNeedsHandle({ origin: "pulse", reason: "peer", text, corrects: "4f2a1b" }), false);
+    assert.equal(correctionNeedsHandle({ origin: "pulse", reason: "peer", text, thread: "spaces/sp1/threads/t9" }), false);
+    assert.equal(correctionNeedsHandle({ origin: "pulse", reason: "correction", text }), false);
+    assert.equal(correctionNeedsHandle({ origin: "pulse", reason: "peer", text: "Drift check: fleet clean, no restarts." }), false);
   });
   it("recognises correction wording that arrived without a corrects", () => {
     // Every positive is the first characters of a real post in the 24h sample; the negatives are posts from
