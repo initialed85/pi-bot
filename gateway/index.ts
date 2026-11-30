@@ -24,8 +24,10 @@
 //   POST /v1/command       {name, args} -> run a slash command in this session
 //   GET  /v1/turns         recent turns (newest first)
 //   GET  /v1/turns/:id     one turn: status, streamed text, tool trail, final text
-//   POST /v1/outbound      {space, thread?, text, reason?} -> 202 {id}; holds an agent-initiated post for
-//                         the bridge to send (the bridge is the only writer to Chat)
+//   POST /v1/outbound      {space, thread?, text, reason?, corrects?} -> 202 {id, status}; holds an
+//                         agent-initiated post for the bridge to send (the bridge is the only writer to
+//                         Chat). `reason` is the enum human|schedule|peer|correction, and the gateway
+//                         overrides it from the turn's real origin - see gateway/publish-policy.ts.
 //   GET  /v1/outbox        bridge-only: claim everything queued (a claim lapses after 30s)
 //   POST /v1/outbox/:id/ack {ok, messageName?, error?, permanent?}
 //
@@ -37,6 +39,17 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  checkFigures,
+  classifyOrigin,
+  corroborates,
+  decideReason,
+  duplicateOf,
+  looksLikeCorrection,
+  resolveCorrection,
+  type Origin,
+  type Reason,
+} from "./publish-policy.ts";
 
 const VERSION = "0.1.0";
 const TOKEN = process.env.PI_CHAT_GATEWAY_TOKEN || "";
@@ -86,6 +99,15 @@ interface Turn {
   answer?: string;
   /** Set when the final message was rejected as leaked tool-call markup, for the trail. */
   answerRejected?: string;
+  /**
+   * Who actually started this run. Measured, never asked: `chat_post` used to take the model's own word for
+   * why it was speaking, and 28 of the 36 posts in the 24h sample said "manual" on a turn a peer wake or an
+   * ambient pulse had started. Set from the bridge's turn token, or from Pi's `customType` on the message.
+   */
+  origin?: Origin;
+  /** Pi's label for a machine-injected message (`pi-team-room-pulse`, `schedule-run`, …), kept so the
+   *  origin stays auditable. */
+  customType?: string;
   /** Turn-id fragments this message quoted from a bridge notice, newest run first. */
   refs?: string[];
   turns: number;
@@ -128,6 +150,24 @@ const OUTBOUND_ATTEMPTS = 5;
 const OUTBOUND_MAX_CHARS = 4000;
 
 /**
+ * Publish-policy knobs. Every default is the strict setting the 2026-11-30 audit asked for; loosening one is
+ * a deliberate act, and the gate logs which rule produced each decision so a change is measurable.
+ */
+const PEER_FIGURE_MODE: "hold" | "figures-only" | "off" =
+  process.env.PI_CHAT_PEER_FIGURES === "figures-only" || process.env.PI_CHAT_PEER_FIGURES === "off"
+    ? (process.env.PI_CHAT_PEER_FIGURES as "figures-only" | "off")
+    : "hold";
+const CORRECTION_MODE: "thread" | "legacy" = process.env.PI_CHAT_CORRECTIONS === "legacy" ? "legacy" : "thread";
+/** An identical body inside this window collapses into the earlier post. 5 minutes, per the audit. */
+const DEDUPE_MS = Number(process.env.PI_CHAT_DEDUPE_MS ?? 300_000);
+/** A held post nobody ever released: kept a day, then marked expired so /chat-outbox stays readable. */
+const HOLD_TTL_MS = Number(process.env.PI_CHAT_HOLD_TTL_MS ?? 24 * 3600_000);
+/** How much tool output per turn is scanned for corroborating numbers. */
+const FIGURE_SCAN_CHARS = Number(process.env.PI_CHAT_FIGURE_CHARS ?? 150_000);
+/** How many in-flight tool calls keep their arguments around for the corroboration check. */
+const TOOL_ARGS_CAP = 200;
+
+/**
  * A message Pi asked to post into Chat with nothing prompting it - a schedule firing, an auto-resume
  * after a pod restart, a peer hand-off. It lives here, in the session's own memory, rather than on a
  * second authenticated surface on the bridge: the bridge holds the Chat credential and is already the
@@ -142,10 +182,25 @@ interface Outbound {
   reason?: string;
   at: number;
   attempts: number;
-  status: "queued" | "delivered" | "failed";
+  /**
+   * "held" is the publish gate saying *not yet*: the bridge never claims it, and a human-origin turn
+   * releases it. "expired" is a held post that never met one.
+   */
+  status: "queued" | "held" | "delivered" | "failed" | "expired" | "dry-run";
   error?: string;
   messageName?: string;
   claimedAt?: number;
+  /** Where the run that posted this actually came from, and what it claimed. */
+  origin?: Origin;
+  reasonClaimed?: string;
+  reasonNote?: string;
+  /** Outbox id or Chat message name of the post a correction corrects. */
+  corrects?: string;
+  holdReason?: string;
+  releasedAt?: number;
+  decidedAt?: number;
+  /** How many identical sends this entry swallowed inside the dedupe window. */
+  suppressedDuplicates?: number;
 }
 
 /** Per-message reminder of the bridge's forwarding rule, appended after the user's text. */
@@ -270,31 +325,112 @@ export default function activate(pi: ExtensionAPI) {
   // ---------------------------------------------------------------- outbound (agent-initiated posts)
 
   const outbox: Outbound[] = [];
+  /**
+   * The gate's own trail. Off by default because the outbox record is the durable one - every post carries
+   * its resolved reason, its measured origin and the rule that held it - and this exists for the pod where
+   * somebody is trying to find out why a post did not arrive. PI_CHAT_GATEWAY_LOG=1 turns it on.
+   */
+  const VERBOSE = process.env.PI_CHAT_GATEWAY_LOG === "1";
+  function log(message: string): void {
+    if (VERBOSE) process.stderr.write(`pi-chat-gateway ${new Date().toISOString()} ${message}\n`);
+  }
+
+  /**
+   * Numbers each turn actually measured, kept off the Turn record so GET /v1/turns stays small. This is what
+   * `chat_post` checks a peer-origin figure against, and it deliberately excludes counts taken from a
+   * transcript, a source map or a doc - see `corroborates` in gateway/publish-policy.ts.
+   */
+  const turnFigures = new Map<string, Set<string>>();
+  /** Tool-call arguments by call id, kept only long enough to judge the result they produced. */
+  const toolArgs = new Map<string, string>();
+  const FIGURE_CAP = 4000;
 
   /** queueOutbound takes a post from the tool or the HTTP surface and holds it for the bridge to send. */
-  function queueOutbound(input: { space?: string; thread?: string; text?: string; reason?: string }): { ok: true; entry: Outbound } | { ok: false; error: string } {
+  /** What the publish gate hands queueOutbound. */
+  interface QueueInput {
+    space?: string;
+    thread?: string;
+    text?: string;
+    reason?: string;
+    dryRun?: boolean;
+    origin?: Origin;
+    reasonClaimed?: string;
+    reasonNote?: string;
+    corrects?: string;
+    /** The gate's decision. "held" is queued but never claimed by the bridge until a human turn releases it. */
+    gateStatus?: "queued" | "held";
+    holdReason?: string;
+  }
+
+  function queueOutbound(input: QueueInput): { ok: true; entry: Outbound; duplicateOf?: string } | { ok: false; error: string } {
     const text = typeof input.text === "string" ? input.text.trim() : "";
     if (!text) return { ok: false, error: "text is required" };
     if (text.length > OUTBOUND_MAX_CHARS) return { ok: false, error: `text is ${text.length} characters, over the ${OUTBOUND_MAX_CHARS} limit` };
+    const dryRun = !!input.dryRun;
     const space = typeof input.space === "string" ? input.space.trim() : "";
-    if (!SPACE_NAME.test(space)) return { ok: false, error: `space must look like "spaces/…" (got ${JSON.stringify(space)})` };
+    if (!dryRun && !space) return { ok: false, error: "space is required unless dry-run" };
+    if (space && !SPACE_NAME.test(space)) return { ok: false, error: `space must look like "spaces/…" (got ${JSON.stringify(space)})` };
+    const thread = typeof input.thread === "string" ? input.thread.trim() : "";
+    if (thread && !SPACE_NAME.test(thread)) return { ok: false, error: `thread must look like "spaces/…/threads/…" (got ${JSON.stringify(thread)})` };
+    const now = Date.now();
+    expireHeld(now);
+    const held = !dryRun && input.gateStatus === "held";
     const entry: Outbound = {
       id: randomUUID().slice(0, 16),
       space,
       text,
       reason: typeof input.reason === "string" ? input.reason.slice(0, 60) : undefined,
-      at: Date.now(),
+      at: now,
       attempts: 0,
-      status: "queued",
+      status: dryRun ? "dry-run" : input.gateStatus || "queued",
+      origin: input.origin,
+      reasonClaimed: input.reasonClaimed,
+      reasonNote: input.reasonNote,
+      corrects: input.corrects,
+      holdReason: held ? input.holdReason : undefined,
+      decidedAt: dryRun ? undefined : now,
     };
-    const thread = typeof input.thread === "string" ? input.thread.trim() : "";
-    if (thread) {
-      if (!SPACE_NAME.test(thread)) return { ok: false, error: `thread must look like "spaces/…/threads/…" (got ${JSON.stringify(thread)})` };
-      entry.thread = thread;
+    if (thread) entry.thread = thread;
+    if (dryRun) return { ok: true, entry };
+    const dupe = duplicateOf(outbox, { space, text, at: entry.at }, now, DEDUPE_MS);
+    if (dupe) {
+      dupe.suppressedDuplicates = (dupe.suppressedDuplicates || 0) + 1;
+      dupe.decidedAt = now;
+      log(`${dupe.id} duplicate suppressed (#${dupe.suppressedDuplicates}): ${text.replace(/\s+/g, " ").slice(0, 60)}`);
+      return { ok: true, entry: dupe, duplicateOf: dupe.id };
     }
     outbox.push(entry);
     while (outbox.length > OUTBOUND_CAP) outbox.shift();
+    if (entry.status === "held") log(`${entry.id} held (${entry.holdReason || "publish gate"}) ${entry.space} "${entry.text.replace(/\s+/g, " ").slice(0, 60)}"`);
+    else log(`${entry.id} queued outbound ${entry.space}${entry.thread ? " in-thread" : ""} "${entry.text.replace(/\s+/g, " ").slice(0, 60)}"${entry.reason ? ` [${entry.reason}]` : ""}`);
     return { ok: true, entry };
+  }
+
+  /** A held post whose window has passed is dropped, with the reason left on the record. */
+  function expireHeld(now: number): void {
+    for (const o of outbox) {
+      if (o.status !== "held" || now - o.at <= HOLD_TTL_MS) continue;
+      o.status = "expired";
+      o.error = `held ${Math.round((now - o.at) / 3600_000)}h without a human-origin turn to release it`;
+      log(`${o.id} held post expired: ${o.text.replace(/\s+/g, " ").slice(0, 60)}`);
+    }
+  }
+
+  /**
+   * Called when a human turn starts. Holding a machine-origin post exists so a person sees the claim before it
+   * becomes a notification; releasing it on the next human turn makes silence the worst case rather than loss.
+   */
+  function releaseHeld(where: string): number {
+    let released = 0;
+    for (const o of outbox) {
+      if (o.status !== "held") continue;
+      o.status = "queued";
+      o.releasedAt = Date.now();
+      o.holdReason = undefined;
+      released++;
+      log(`${o.id} released (${where}): ${o.text.replace(/\s+/g, " ").slice(0, 60)}`);
+    }
+    return released;
   }
 
   /** takeOutbox hands the bridge everything due: queued, or claimed long enough ago that the claim lapsed. */
@@ -388,6 +524,9 @@ export default function activate(pi: ExtensionAPI) {
   // mailed into a thread. It gets recorded as a "pane" turn so /v1/state can still explain it.
   function openPaneTurn(): Turn {
     const turn = makeTurn(`pane-${++paneRuns}`, { id: `pane-${paneRuns}`, text: "", source: "pane", at: Date.now() });
+    // A pane run is the person at the terminal unless a message_start overwrites it. chat_post can still
+    // block a post from it: being at a keyboard is not the same as having asked for a Chat notification.
+    turn.origin = "pane";
     note(turn);
     return turn;
   }
@@ -418,6 +557,16 @@ export default function activate(pi: ExtensionAPI) {
 
   off.push(
     pi.on("session_shutdown", async () => {
+      // The event handlers Pi gave us back are cheap to drop, and the timers attached to them are not:
+      // an uncleared 1 s interval keeps the process of a `pi --print` run alive after the session ends,
+      // which is exactly what a test that boots the extension discovers the hard way.
+      for (const f of off.splice(0)) {
+        try {
+          f();
+        } catch {
+          // best effort
+        }
+      }
       if (compactTimer) {
         clearInterval(compactTimer);
         compactTimer = undefined;
@@ -474,6 +623,19 @@ export default function activate(pi: ExtensionAPI) {
     pi.on("message_start", async (event, ctx) => {
       ctxRef = ctx;
       const message: any = event.message;
+      // Machine-origin turns come first, and on `customType` rather than on role: Pi injects peer wakes,
+      // ambient pulses, scheduled prompts and resume prompts as custom messages (316 pulses, 193 wakes,
+      // 19 schedule-runs and 10 resume prompts in this session's own transcript), and those are the runs that
+      // used to speak to Ed unasked - 16 posts from a wake and 8 from a pulse, against 1 from a human.
+      const customType = typeof message?.customType === "string" ? message.customType : "";
+      if (customType) {
+        const origin = classifyOrigin({ customType, text: textOf(message) });
+        if (!active) active = openPaneTurn();
+        active.origin = origin;
+        active.customType = customType;
+        log(`turn ${active.id} origin=${origin} (customType ${customType})`);
+        return;
+      }
       if (message?.role !== "user") return;
       const raw = textOf(message);
       const refs = [...raw.matchAll(TURN_TOKEN)].map((m) => m[1].toLowerCase());
@@ -511,6 +673,11 @@ export default function activate(pi: ExtensionAPI) {
         active = turn;
       }
       const owner = active!;
+      // A human turn both sets the reason a post may claim and releases whatever the gate held: that is the
+      // promise a hold makes, that the claim reaches a person rather than being lost.
+      owner.origin = "human";
+      const released = releaseHeld("human Chat turn");
+      if (released) log(`${released} held post(s) released by a human turn`);
       if (refs.length) {
         owner.refs = Array.from(new Set([...(owner.refs ?? []), ...refs]));
       }
@@ -558,6 +725,15 @@ export default function activate(pi: ExtensionAPI) {
       ctxRef = ctx;
       if (!active) return;
       pushTool(active, { id: event.toolCallId, name: event.toolName, phase: "start", summary: summarise(event.args), at: Date.now() });
+      // What the call *asked for* is where a bogus measurement is visible. Counting strings in a session
+      // transcript looks like evidence and is not, so the args are remembered to judge the result by.
+      const argsText = safeJson(event.args);
+      toolArgs.set(event.toolCallId, argsText.slice(0, 2000));
+      while (toolArgs.size > TOOL_ARGS_CAP) {
+        const oldest = toolArgs.keys().next();
+        if (oldest.done) break;
+        toolArgs.delete(oldest.value);
+      }
     }),
   );
 
@@ -565,6 +741,19 @@ export default function activate(pi: ExtensionAPI) {
     pi.on("tool_execution_end", async (event, ctx) => {
       ctxRef = ctx;
       if (!active) return;
+      const args = toolArgs.get(event.toolCallId) || "";
+      toolArgs.delete(event.toolCallId);
+      const resultText = fullText(event.result);
+      const figures = active ? turnFigures.get(active.id) || newTurnFigures(active.id) : undefined;
+      // A corroborating call's own arguments count too: `--since=24h` is part of the measurement, and a post
+      // that says "in 24h" is stating the window it queried, not inventing a figure.
+      if (figures && !event.isError && corroborates(args)) {
+        for (const n of (args + " " + resultText).match(/\d[\d,]*(?:\.\d+)?/g) || []) {
+          const norm = n.replace(/,/g, "");
+          if (norm && !figures.has(norm)) figures.add(norm);
+          if (figures.size >= FIGURE_CAP) break;
+        }
+      }
       pushTool(active, {
         id: event.toolCallId,
         name: event.toolName,
@@ -612,6 +801,38 @@ export default function activate(pi: ExtensionAPI) {
   function pushTool(turn: Turn, step: ToolStep) {
     turn.tools.push(step);
     if (turn.tools.length > TOOL_TRAIL_CAP) turn.tools.splice(0, turn.tools.length - TOOL_TRAIL_CAP);
+  }
+
+  function safeJson(value: any): string {
+    try {
+      return typeof value === "string" ? value : JSON.stringify(value) || "";
+    } catch {
+      return String(value);
+    }
+  }
+
+  /** Like `summarise` but uncapped up to FIGURE_SCAN_CHARS: a number past the 240-char summary still counts. */
+  function fullText(value: any): string {
+    let text: string;
+    if (typeof value === "string") text = value;
+    else if (value && Array.isArray(value.content)) {
+      text = value.content
+        .filter((part: any) => part?.type === "text")
+        .map((part: any) => part.text)
+        .join(" ");
+    } else text = safeJson(value);
+    return (text || "").slice(0, FIGURE_SCAN_CHARS);
+  }
+
+  function newTurnFigures(turnId: string): Set<string> {
+    const set = new Set<string>();
+    turnFigures.set(turnId, set);
+    while (turnFigures.size > TURN_CAP) {
+      const oldest = turnFigures.keys().next();
+      if (oldest.done) break;
+      turnFigures.delete(oldest.value);
+    }
+    return set;
   }
 
   function summarise(value: any): string {
@@ -724,6 +945,7 @@ export default function activate(pi: ExtensionAPI) {
         activeTurn: active?.id,
         turns: order.length,
         outbox: outbox.filter((o) => o.status === "queued").length,
+        held: outbox.filter((o) => o.status === "held").length,
         commands: pi.getCommands().length,
         contextUsage: ctx?.getContextUsage ? safe(() => ctx.getContextUsage()) : undefined,
       });
@@ -877,12 +1099,53 @@ export default function activate(pi: ExtensionAPI) {
 
     if (method === "POST" && url === "/v1/outbound") {
       const body = await readBody(request);
-      const result = queueOutbound(body);
+      // An HTTP post has no turn of its own to be measured against, so the gate treats it as machine-origin:
+      // it has to declare a reason it can support, and a peer one still needs a figure from whatever turn is
+      // running. Nothing in the fleet calls this surface today; the strictness is so it cannot become the way
+      // around the gate.
+      const space = typeof body.space === "string" ? body.space.trim() : "";
+      if (!space) {
+        sendJson(response, 400, { error: "space is required" });
+        return;
+      }
+      const text = typeof body.text === "string" ? body.text : "";
+      const gate = gatePost({
+        space,
+        thread: typeof body.thread === "string" ? body.thread : undefined,
+        text,
+        reason: typeof body.reason === "string" ? body.reason : undefined,
+        corrects: typeof body.corrects === "string" ? body.corrects : undefined,
+      });
+      if (!gate.ok) {
+        sendJson(response, 400, { error: gate.error, reason: gate.reason, origin: gate.origin });
+        return;
+      }
+      const result = queueOutbound({
+        space: gate.space,
+        thread: gate.thread,
+        text,
+        reason: gate.reason,
+        origin: gate.origin,
+        reasonClaimed: typeof body.reason === "string" ? body.reason : undefined,
+        reasonNote: gate.note,
+        corrects: gate.corrected,
+        gateStatus: gate.gateStatus,
+        holdReason: gate.holdReason,
+      });
       if (!result.ok) {
         sendJson(response, 400, { error: result.error });
         return;
       }
-      sendJson(response, 202, { ok: true, id: result.entry.id, status: result.entry.status, space: result.entry.space });
+      sendJson(response, 202, {
+        ok: true,
+        id: result.entry.id,
+        status: result.entry.status,
+        space: result.entry.space,
+        reason: gate.reason,
+        origin: gate.origin,
+        duplicateOf: result.duplicateOf,
+        holdReason: result.entry.holdReason,
+      });
       return;
     }
 
@@ -947,29 +1210,102 @@ export default function activate(pi: ExtensionAPI) {
     },
   });
 
+  /** The newest turn we know about, for a post made outside a run Pi handed us a message for. */
+  function mostRecentTurn(): Turn | undefined {
+    let best: Turn | undefined;
+    for (const id of order) {
+      const t = turns.get(id);
+      if (t && (!best || t.createdAt >= best.createdAt)) best = t;
+    }
+    return best;
+  }
+
+  interface GateResult {
+    ok: boolean;
+    error?: string;
+    reason?: Reason;
+    origin?: Origin;
+    note?: string;
+    space: string;
+    thread?: string;
+    gateStatus?: "queued" | "held";
+    holdReason?: string;
+    figures?: { matched: string[]; unverified: string[]; noFigures: boolean };
+    corrected?: string;
+    duplicateOf?: string;
+  }
+
   /**
-   * The tool that makes pi-chat able to speak first. Nothing about it bypasses the bridge: the post is
-   * queued here and the bridge sends it under its own Chat credential, which is where the allowlist,
-   * the length cap, the per-hour cap, the turn marker and the idempotent client id all live. So this is
-   * not a second path to Chat - it is the same path, entered from the other end.
+   * The publish gate, shared by the `chat_post` tool and POST /v1/outbound so there is one rule.
+   *
+   * It answers three questions the model was previously allowed to answer about itself:
+   *   1. who started this turn - read off the transcript, not off `reason`;
+   *   2. if a correction, where does it belong - the thread of the post it corrects, never a new root claim;
+   *   3. if nobody asked (a peer wake or an ambient pulse), does this post contain a number this turn
+   *      actually measured - if not, it is held, not sent.
+   * Dedupe of an identical body inside 5 minutes happens in queueOutbound so both surfaces get it.
+   */
+  function gatePost(input: { space: string; thread?: string; text: string; reason?: string; corrects?: string }): GateResult {
+    const turn = active || mostRecentTurn();
+    const origin: Origin = turn?.origin || "unknown";
+    const decided = decideReason({ reason: input.reason, origin });
+    let space = input.space;
+    let thread = (input.thread || "").trim() || undefined;
+    let corrected: string | undefined;
+    const out: GateResult = { ok: true, reason: decided.reason, origin, space, thread, note: decided.note, gateStatus: "queued" };
+    if (decided.reason === "correction") {
+      const verdict = resolveCorrection({ space, thread, corrects: input.corrects, outbox, mode: CORRECTION_MODE });
+      if (!verdict.ok) return { ok: false, error: verdict.error, reason: decided.reason, origin, space, thread, note: decided.note };
+      if (verdict.space) space = verdict.space;
+      if (verdict.thread) thread = verdict.thread;
+      corrected = verdict.via;
+      out.corrected = verdict.via;
+    }
+    out.space = space;
+    out.thread = thread;
+    if (decided.reason === "peer") {
+      const verdict = checkFigures({ text: input.text, toolTexts: turn ? turnFigures.get(turn.id) || [] : [], mode: PEER_FIGURE_MODE });
+      out.figures = { matched: verdict.matched, unverified: verdict.unverified, noFigures: verdict.noFigures };
+      if (!verdict.ok) {
+        out.gateStatus = "held";
+        out.holdReason = verdict.reason;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * The tool that lets pi-chat speak first. Nothing about it bypasses the bridge: the post is queued here and
+   * the bridge sends it under its own Chat credential, which is where the allowlist, the length cap, the
+   * per-hour cap, the turn marker and the idempotent client id all live. So this is not a second path to
+   * Chat - it is the same path, entered from the other end.
+   *
+   * What it now refuses to take on trust is the reason. The 24h audit counted 32 distinct posts to Ed's phone,
+   * 23 of which opened as a correction of something said a median of 15 minutes earlier, and 25 of 36 came
+   * from a turn a peer message or an ambient pulse had started - while every one of them that volunteered a
+   * reason said "manual". Origin is now read from the run, and a machine-origin figure has to be a
+   * measurement from that same run.
    */
   pi.registerTool({
     name: "chat_post",
     label: "Chat post",
     description:
-      "Post a message into Google Chat that is not the answer to a Chat message - a scheduled prompt firing, an auto-resume after a pod restart, or a task handed over by another agent. The bridge only sends posts whose space is in its PI_CHAT_OUTBOUND_SPACES allowlist, and it refuses the rest.",
+      "Post a message into Google Chat that is not the answer to a Chat message. The gateway resolves `reason` from the origin of the current turn (human|schedule|peer|correction) and overrides a self-reported one: a peer- or pulse-origin post is held unless it carries a figure this turn's own tool output produced, and a correction is routed into the thread of the post it corrects. The bridge only sends posts whose space is in its PI_CHAT_OUTBOUND_SPACES allowlist, and it refuses the rest.",
     promptSnippet: "Post into a Chat space or thread without a Chat message prompting it",
     promptGuidelines: [
-      "Use chat_post when a scheduled prompt, an auto-resume after a restart, or a peer message asks you to tell someone something in Chat rather than answer them here.",
-      "chat_post defaults to the root of the chat the last message came from; pass space or thread when the target is a different conversation, and pass thread when it must land inside one.",
+      "Publish-first applies to a question about a live state, not to a number: for a figure, measure it in this turn and quote where it came from, because a Chat notification cannot be unsaid.",
+      "reason is human|schedule|peer|correction and the gateway derives it from the turn. A turn started by a peer wake or an ambient pulse cannot claim human.",
+      "A correction passes corrects: an outbox id, a Chat message name, or the thread it belongs to; it lands in that thread and never as a new root message.",
+      "An identical body inside 5 minutes collapses into the earlier post, including a retry aimed at a different space.",
       "Do not use chat_post to narrate progress or to report what you are about to do; post the thing a person needed to hear, once.",
-      "A chat_post result saying 'queued' means it is NOT in Chat yet - if it matters that it landed, say so rather than claiming it posted.",
+      "A chat_post result saying 'queued' means it is NOT in Chat yet - if it matters that it landed, say so rather than claiming it posted. 'held' means nobody has seen it and it waits for a human turn.",
     ],
     parameters: Type.Object({
       text: Type.String({ description: "Markdown text to post. Keep it self-contained: a person reading it cold in a room has no idea you asked this question." }),
       space: Type.Optional(Type.String({ description: `Target space, "spaces/…". Defaults to the chat this session is already in.` })),
       thread: Type.Optional(Type.String({ description: `"spaces/…/threads/…". Omit to post at the space root.` })),
-      reason: Type.Optional(Type.String({ description: "Why this is being posted unprompted: schedule, resume, peer, or manual. Logged, not shown to anyone." })),
+      reason: Type.Optional(Type.String({ description: "Why this is being posted unprompted. The gateway checks it against the turn's origin and overrides it; the truth is what ships." })),
+      corrects: Type.Optional(Type.String({ description: "Required with reason: 'correction'. The outbox id, Chat message name, or spaces/…/threads/… of the post being corrected." })),
     }),
 
     async execute(_toolCallId, params, signal, _onUpdate, ctx) {
@@ -981,11 +1317,88 @@ export default function activate(pi: ExtensionAPI) {
           details: { ok: false },
         };
       }
-      const queued = queueOutbound({ space: target, thread: params.thread, text: params.text, reason: params.reason });
+      const gate = gatePost({ space: target, thread: params.thread, text: params.text, reason: params.reason, corrects: params.corrects });
+      if (!gate.ok) {
+        return {
+          content: [{ type: "text", text: `chat_post refused by the publish gate: ${gate.error}` }],
+          details: { ok: false, reason: gate.reason, origin: gate.origin, error: gate.error },
+        };
+      }
+      if (params["dry-run"]) {
+        const asPost: Outbound = {
+          id: "dry-run",
+          space: gate.space,
+          thread: gate.thread,
+          text: params.text,
+          reason: gate.reason,
+          at: Date.now(),
+          attempts: 0,
+          status: "dry-run",
+        };
+        const body = bodyFor(asPost);
+        if (!body.ok) return { content: [{ type: "text", text: `dry-run failed to resolve its target space: ${body.error}` }], details: { ok: false } };
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `DRY RUN - nothing was queued and nothing was sent. What the bridge WOULD send as you to ${gate.space}${gate.thread ? " in-thread" : " (root)"}:`,
+                "",
+                body.body.text,
+                "",
+                `name: ${body.body.name || "(root of the space)"}`,
+                `mentions: ${body.mentions ? body.mentions.join(", ") : "none"}`,
+                `gate: reason=${gate.reason} origin=${gate.origin} (${gate.note})${gate.corrected ? ` corrects via ${gate.corrected}` : ""}`,
+              ].join("\n"),
+            }
+          ],
+          details: { ok: true, dryRun: true, name: body.body.name, mentions: body.mentions, reason: gate.reason, origin: gate.origin },
+        };
+      }
+      const queued = queueOutbound({
+        space: gate.space,
+        thread: gate.thread,
+        text: params.text,
+        reason: gate.reason,
+        origin: gate.origin,
+        reasonClaimed: params.reason,
+        reasonNote: gate.note,
+        corrects: params.corrects,
+        gateStatus: gate.gateStatus,
+        holdReason: gate.holdReason,
+      });
       if (!queued.ok) {
         return { content: [{ type: "text", text: `chat_post refused before queueing: ${queued.error}` }], details: { ok: false } };
       }
       const entry = queued.entry;
+      if (queued.duplicateOf) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: `Not posted: this is the same text as ${entry.id}, ${entry.status}${entry.suppressedDuplicates ? `, ${entry.suppressedDuplicates} identical send(s) collapsed into it` : ""}. If it needs to go out again, say something different - the reader has already seen this.`,
+            }
+          ],
+          details: { ok: true, duplicateOf: entry.id, status: entry.status, reason: gate.reason, origin: gate.origin },
+        };
+      }
+      if (entry.status === "held") {
+        return {
+          content: [
+            {
+              type: "text",
+              text: [
+                `Held in the outbox, NOT posted to Chat. This turn is ${gate.origin}-origin, and the figure rule for a turn nobody asked about says: ${entry.holdReason}.`,
+                gate.figures ? `figures in the post: ${gate.figures.matched.length} corroborated, ${gate.figures.unverified.length} not${gate.figures.noFigures ? " (the post states no number)" : ""}` : "",
+                "It goes out on its own if a human turn arrives. Otherwise either measure it in this turn and repost, or answer here.",
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            }
+          ],
+          details: { ok: true, id: entry.id, status: "held", reason: gate.reason, origin: gate.origin, holdReason: entry.holdReason },
+        };
+      }
       // Wait a little for the bridge's ack, so the tool reports a delivery rather than an intention. The
       // bridge drains on its own timer; if it is restarting, this returns queued and that is the truth.
       const deadline = Date.now() + 6000;
@@ -995,14 +1408,14 @@ export default function activate(pi: ExtensionAPI) {
       }
       const where = entry.thread ? `thread ${entry.thread}` : `root of ${entry.space}`;
       if (entry.status === "delivered") {
-        return { content: [{ type: "text", text: `Posted to the ${where}. Chat message: ${entry.messageName || "(name not returned)"}` }], details: { ok: true, id: entry.id, messageName: entry.messageName } };
+        return { content: [{ type: "text", text: `Posted to the ${where}. Chat message: ${entry.messageName || "(name not returned)"}` }], details: { ok: true, id: entry.id, messageName: entry.messageName, reason: gate.reason, origin: gate.origin } };
       }
       if (entry.status === "failed") {
-        return { content: [{ type: "text", text: `The bridge will not post this (${where}): ${entry.error || "it gave up after " + entry.attempts + " attempts"}` }], details: { ok: false, id: entry.id } };
+        return { content: [{ type: "text", text: `The bridge will not post this (${where}): ${entry.error || "it gave up after " + entry.attempts + " attempts"}` }], details: { ok: false, id: entry.id, reason: gate.reason, origin: gate.origin } };
       }
       return {
         content: [{ type: "text", text: `Queued for the ${where} (id ${entry.id}) - the bridge has not confirmed the post yet. If it matters that it landed, check later or say it is queued.` }],
-        details: { ok: true, queued: true, id: entry.id },
+        details: { ok: true, queued: true, id: entry.id, reason: gate.reason, origin: gate.origin },
       };
     },
   });
@@ -1016,7 +1429,12 @@ export default function activate(pi: ExtensionAPI) {
         ctx.ui.notify("pi-chat-gateway: nothing outbound this session", "info");
         return;
       }
-      const lines = outbox.slice(-10).map((o) => `${o.id} ${o.status}${o.error ? ` (${o.error.slice(0, 50)})` : ""} ${o.space} ${o.text.replace(/\s+/g, " ").slice(0, 50)}`);
+      const lines = outbox.slice(-10).map((o) => {
+        const flags = [o.reason ? `${o.reason}/${o.origin || "?"}` : "", o.holdReason ? `held: ${o.holdReason}` : "", o.error ? o.error.slice(0, 50) : "", o.suppressedDuplicates ? `x${o.suppressedDuplicates + 1}` : ""]
+          .filter(Boolean)
+          .join(" ");
+        return `${o.id} ${o.status}${flags ? ` (${flags})` : ""} ${o.space} ${o.text.replace(/\s+/g, " ").slice(0, 50)}`;
+      });
       ctx.ui.notify(`pi-chat-gateway outbound (${outbox.length}):\n${lines.join("\n")}`, "info");
     },
   });

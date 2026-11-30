@@ -20,8 +20,46 @@ late, and three were still queued past their 30-minute ping (`agent started the 
   of queueing: while one is running, every later message waits. Go long only when the content is a report,
   and then say in the first line that it is one.
 - One subject per message. If a message carries three unrelated findings, it should have been three posts.
-- **A Chat message is answered before deep work starts, not after.** Investigation that takes many tool calls
-  belongs in a scheduled job or a background job; a waiting person gets a short answer first and a detail
-  message when the work is done.
+- **Publish first when the question is about a live state** - "is the deploy up?", "did the message arrive?",
+  "what is the room temperature?". Say you are answering from the last known state rather than pretending you
+  already measured it. This rule does **not** apply to a number: see the contract below.
+- **A Chat message from a human is answered before deep work starts, not after.** Investigation that takes many
+  tool calls belongs in a scheduled job or a background job; a waiting person gets a short answer first and a
+  detail message when the work is done.
 - A number that is arithmetic rather than measured says so, and a claim that has been retracted is corrected
   in the same day it was made.
+
+## Measurement contract
+
+A figure that goes into Chat is a claim Ed cannot check on a phone, and a correction is a second notification.
+Before any number is published:
+
+1. Count **events in a log written by the running process**, or issue the query live. Never count strings.
+2. A figure that came from grepping a session transcript, a source map, `node_modules` or a doc is a figure
+   about **files**, not about behaviour, and it does not get published. (`581 warm spends` was 291 toolResults
+   plus 254 assistant messages of this agent's own prose saying `cache_warm`.)
+3. Say which store counted what, in the post itself: `581 in bridge decisions.log over 24h`, not `581`.
+
+## What the gateway will not let you publish
+
+`chat_post` resolves `reason` from the origin of the running turn (`human|schedule|peer|correction`) and
+overrides a self-reported one. Measured on this session's own 24h transcript (the replay command below): 106
+turns, 90 of them started by a peer wake or an ambient pulse; 37 posts, every one of which volunteered a
+reason, and 7 of the 8 that said `manual` were machine-origin turns. 22 read like a correction of something
+said a median 8 minutes earlier - each one 8 minutes after the post immediately before it - and not one of
+them named what it corrected.
+
+- A **peer- or pulse-origin** post is held unless a figure in it was produced by a tool call in that same turn
+  (gateway/publish-policy.ts, `PI_CHAT_PEER_FIGURES`). Held means unseen by anyone: it is released when a human
+  turn arrives.
+- A **correction** must pass `corrects:` - an outbox id, a Chat message name, or a thread - and is routed into
+  the thread of the post it corrects, never posted as a new root assertion. Correction wording without a
+  `corrects:` is not blocked; the tool result tells you it will land as a new assertion, so thread it.
+- An **identical body within 5 minutes** collapses into the earlier post, including a retry aimed at a
+  different space.
+
+`node --experimental-strip-types eval/publish-policy/replay.mjs --since=24h --until=<ISO>` replays a transcript
+through these rules and prints what would have gone out - pin `--until` or the window slides. On the window that
+motivated them it holds 27 of 37 posts and blocks none of the human-origin ones; with the knobs set to the old
+behaviour all 37 go out, so every block is attributable to a rule here. Change a threshold here, in the policy
+module, and the replay together.
