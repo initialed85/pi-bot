@@ -53,8 +53,10 @@ them named what it corrected.
   (gateway/publish-policy.ts, `PI_CHAT_PEER_FIGURES`). Held means unseen by anyone: it is released when a human
   turn arrives.
 - A **correction** must pass `corrects:` - an outbox id, a Chat message name, or a thread - and is routed into
-  the thread of the post it corrects, never posted as a new root assertion. Correction wording without a
-  `corrects:` is not blocked; the tool result tells you it will land as a new assertion, so thread it.
+  the thread of the post it corrects, never posted as a new root assertion. Every successful `chat_post`
+  reports both handles (`... Chat message: spaces/X/messages/Y (id Z)`) and the held/queued notes report the
+  outbox id, so the handle is always available in the transcript of the session that posted it. Correction
+  wording without a `corrects:` is not blocked; the tool result tells you it will land as a new assertion.
 - An **identical body within 5 minutes** collapses into the earlier post, including a retry aimed at a
   different space.
 

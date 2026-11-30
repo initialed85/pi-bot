@@ -22,6 +22,13 @@ describe("classifyOrigin", () => {
   it("calls a bridge-marked Chat message human", () => {
     assert.equal(classifyOrigin({ source: "chat", text: "[pi-chat:cd8ea4740aafe789] initialed85 _ <e@x>: hi" }), "human");
   });
+  it("prefers pi-team-room v0.3.0's own turnOrigin label", () => {
+    assert.equal(classifyOrigin({ customType: "pi-team-room-wake", turnOrigin: "peer" }), "peer");
+    assert.equal(classifyOrigin({ customType: "pi-team-room-checkpoint", turnOrigin: "pulse" }), "pulse");
+    // An unknown label is not an origin: the customType fallback still has to work.
+    assert.equal(classifyOrigin({ customType: "pi-team-room-pulse", turnOrigin: "whatever" }), "pulse");
+    assert.equal(classifyOrigin({ source: "pane", turnOrigin: "peer" }), "peer");
+  });
   it("reads Pi's own customType for each machine wake", () => {
     assert.equal(classifyOrigin({ customType: "pi-team-room-pulse", text: "Team pulse (machine-wide shared context):" }), "pulse");
     assert.equal(classifyOrigin({ customType: "pi-team-room-wake", text: "[Team inbox — followUp — 4 queued messages]" }), "peer");

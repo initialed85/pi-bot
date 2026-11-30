@@ -628,12 +628,15 @@ export default function activate(pi: ExtensionAPI) {
       // 19 schedule-runs and 10 resume prompts in this session's own transcript), and those are the runs that
       // used to speak to Ed unasked - 16 posts from a wake and 8 from a pulse, against 1 from a human.
       const customType = typeof message?.customType === "string" ? message.customType : "";
-      if (customType) {
-        const origin = classifyOrigin({ customType, text: textOf(message) });
+      // v0.3.0 of pi-team-room puts the origin of its own injection in `turnOrigin`; older builds leave it
+      // absent and we classify from `customType` instead.
+      const turnOrigin = typeof message?.turnOrigin === "string" ? message.turnOrigin : typeof message?.details?.turnOrigin === "string" ? message.details.turnOrigin : "";
+      if (customType || turnOrigin) {
+        const origin = classifyOrigin({ customType, turnOrigin, text: textOf(message) });
         if (!active) active = openPaneTurn();
         active.origin = origin;
         active.customType = customType;
-        log(`turn ${active.id} origin=${origin} (customType ${customType})`);
+        log(`turn ${active.id} origin=${origin} (customType ${customType || "-"} turnOrigin ${turnOrigin || "-"})`);
         return;
       }
       if (message?.role !== "user") return;
@@ -1408,7 +1411,9 @@ export default function activate(pi: ExtensionAPI) {
       }
       const where = entry.thread ? `thread ${entry.thread}` : `root of ${entry.space}`;
       if (entry.status === "delivered") {
-        return { content: [{ type: "text", text: `Posted to the ${where}. Chat message: ${entry.messageName || "(name not returned)"}` }], details: { ok: true, id: entry.id, messageName: entry.messageName, reason: gate.reason, origin: gate.origin } };
+        // The outbox id goes in the visible text, not only in `details`, because it is the handle a later
+        // correction has to pass as `corrects:` - and a correction cannot be written without it.
+        return { content: [{ type: "text", text: `Posted to the ${where}. Chat message: ${entry.messageName || "(name not returned)"} (id ${entry.id})` }], details: { ok: true, id: entry.id, messageName: entry.messageName, reason: gate.reason, origin: gate.origin } };
       }
       if (entry.status === "failed") {
         return { content: [{ type: "text", text: `The bridge will not post this (${where}): ${entry.error || "it gave up after " + entry.attempts + " attempts"}` }], details: { ok: false, id: entry.id, reason: gate.reason, origin: gate.origin } };

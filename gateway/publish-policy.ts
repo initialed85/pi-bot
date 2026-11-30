@@ -57,8 +57,15 @@ const MACHINE_ORIGIN: Record<string, Origin> = {
  * The fallback strings (not just customType) exist because a peer wake also arrives appended to a real user
  * message, and because the 24h sample shows Pi delivering some of these as plain text.
  */
-export function classifyOrigin(input: { source?: string; customType?: string; text?: string }): Origin {
+export function classifyOrigin(input: { source?: string; customType?: string; turnOrigin?: string; text?: string }): Origin {
   if (input.source === "chat") return "human";
+  // pi-team-room v0.3.0 labels the run it woke you for, and says so in the injected entry (`turnOrigin`).
+  // Prefer the label over our own reading of `customType`; fall back to it, because a pod on 0.2.0 sends
+  // neither and the two versions are expected to coexist while the fleet rolls.
+  const labelled = (input.turnOrigin || "").trim().toLowerCase();
+  if (labelled === "human" || labelled === "pane" || labelled === "peer" || labelled === "pulse" || labelled === "schedule" || labelled === "resume") {
+    return labelled;
+  }
   const ct = (input.customType || "").trim();
   if (MACHINE_ORIGIN[ct]) return MACHINE_ORIGIN[ct];
   const head = (input.text || "").trim().slice(0, 240);

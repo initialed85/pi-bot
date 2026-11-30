@@ -268,7 +268,10 @@ agent's own transcript. A correction needs `corrects:` and is routed into the th
 `eval/publish-policy/replay.mjs` re-decides a transcript under these rules, calling the same functions rather
 than a copy of them; on the 24h window that motivated them it holds 27 of 37 posts, blocks no human-origin post,
 and holds nothing when the knobs are set to the old behaviour. A post that reads like a correction without
-naming `corrects:` is hinted at, not blocked.
+naming `corrects:` is hinted at, not blocked; every successful post returns the two handles `corrects:` takes
+(the Chat message name and the outbox id), and `turnOrigin` from pi-team-room v0.3.0 is preferred over the
+`customType` sniff when a pod is on it. The outbox is session memory: after a restart a correction can still
+name a `spaces/…/messages/…` or a thread, but not an outbox id that no longer exists.
 
 The grant is per space and deliberately separate from the reply gate: being allowed to answer in a room
 is not being allowed to speak first in one. With `PI_CHAT_OUTBOUND_SPACES` empty the drain loop never
