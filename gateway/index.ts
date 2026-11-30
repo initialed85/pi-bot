@@ -42,11 +42,14 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   checkFigures,
   classifyOrigin,
+  correctionNeedsHandle,
   corroborates,
   decideReason,
-  correctionNeedsHandle,
   duplicateOf,
+  figuresOf,
+  holdLifetimeMs,
   looksLikeCorrection,
+  RELEASE_MAX_PER_TURN,
   resolveCorrection,
   type Origin,
   type Reason,
@@ -140,6 +143,17 @@ const MARKER = /\[pi-chat:([A-Za-z0-9_-]{3,40})\]/g;
  * the second line of defence, and it keeps the reference on the turn record so /status can say which
  * earlier turn a person was asking about.
  */
+/** A duration a person can read at a glance, at the scale the number actually has. */
+function fmtDur(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return "0s";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = Math.round(ms / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.round(secs / 60);
+  if (mins < 60) return `${mins}m`;
+  return `${Math.floor(mins / 60)}h${String(mins % 60).padStart(2, "0")}`;
+}
+
 const TURN_TOKEN = /\u27e6pi-chat ([0-9a-fA-F]{4,40})\u27e7/g;
 
 /** Space names Chat hands out: `spaces/AAAA…`, optionally with `/threads/AAAA…` on the end. */
@@ -163,8 +177,28 @@ const PEER_FIGURE_MODE: "hold" | "figures-only" | "off" =
 const CORRECTION_MODE: "thread" | "legacy" = process.env.PI_CHAT_CORRECTIONS === "legacy" ? "legacy" : "thread";
 /** An identical body inside this window collapses into the earlier post. 5 minutes, per the audit. */
 const DEDUPE_MS = Number(process.env.PI_CHAT_DEDUPE_MS ?? 300_000);
-/** A held post nobody ever released: kept a day, then marked expired so /chat-outbox stays readable. */
-const HOLD_TTL_MS = Number(process.env.PI_CHAT_HOLD_TTL_MS ?? 24 * 3600_000);
+/**
+ * Lifetime of a hold, which is the point at which it stops being "waiting for a human" and becomes a stale
+ * assertion about to arrive after the decision it was written for. The defaults per origin live in
+ * `holdLifetimeMs`; `PI_CHAT_HOLD_TTL_MS` overrides every origin with one number, and `PI_CHAT_HOLD_MS_*`
+ * overrides one origin. Both exist because the default is a policy, not a constant, and because a hold that
+ * cannot be shortened cannot be tested.
+ */
+const HOLD_TTL_MS = Number(process.env.PI_CHAT_HOLD_TTL_MS ?? 0);
+/** Per-origin hold lifetime, for "peer holds are worth 20 minutes right now" without changing the others. */
+const HOLD_LIFETIME_OVERRIDES: Partial<Record<Origin, number>> = {};
+for (const [origin, key] of [
+  ["peer", "PI_CHAT_HOLD_MS_PEER"],
+  ["pulse", "PI_CHAT_HOLD_MS_PULSE"],
+  ["resume", "PI_CHAT_HOLD_MS_RESUME"],
+  ["schedule", "PI_CHAT_HOLD_MS_SCHEDULE"],
+  ["human", "PI_CHAT_HOLD_MS_HUMAN"],
+] as const) {
+  const value = Number(process.env[key] ?? 0);
+  if (Number.isFinite(value) && value > 0) HOLD_LIFETIME_OVERRIDES[origin] = value;
+}
+/** How many held posts one human turn releases; the rest keep waiting rather than arriving as a burst. */
+const RELEASE_MAX = Number(process.env.PI_CHAT_RELEASE_MAX ?? RELEASE_MAX_PER_TURN);
 /**
  * How many times one run may be refused for correction wording that names no target before the gate stops
  * arguing. Counted per turn, not per session: the rule exists to make the model pass `corrects:`, and a
@@ -419,9 +453,11 @@ export default function activate(pi: ExtensionAPI) {
   /** A held post whose window has passed is dropped, with the reason left on the record. */
   function expireHeld(now: number): void {
     for (const o of outbox) {
-      if (o.status !== "held" || now - o.at <= HOLD_TTL_MS) continue;
+      if (!expired(o, now)) continue;
       o.status = "expired";
-      o.error = `held ${Math.round((now - o.at) / 3600_000)}h without a human-origin turn to release it`;
+      // "held 21h without a human-origin turn" tells a reader nothing about why it stopped mattering; the
+      // lifetime is per origin, so name both numbers.
+      o.error = `no human-origin turn to release it within ${fmtDur(holdLifetime(o))}, the ${o.origin || "unknown"}-origin hold lifetime; it waited ${fmtDur(now - o.at)}`;
       log(`${o.id} held post expired: ${o.text.replace(/\s+/g, " ").slice(0, 60)}`);
     }
   }
@@ -431,21 +467,51 @@ export default function activate(pi: ExtensionAPI) {
    * becomes a notification; releasing it on the next human turn makes silence the worst case rather than loss.
    */
   function releaseHeld(where: string): number {
-    let released = 0;
-    for (const o of outbox) {
-      if (o.status !== "held") continue;
+    const now = Date.now();
+    // Mark the ones that have run out first, so a human turn leaves behind a record that reads "expired", not
+    // a hold that is quietly unreleasable.
+    expireHeld(now);
+    // Oldest first: the claim a person has been waiting on longest is the one worth their attention, and the
+    // cap is what stops a single human turn turning nine suppressed posts into nine simultaneous ones.
+    const waiting = outbox.filter((o) => o.status === "held" && !expired(o, now));
+    const due = waiting.slice(0, Math.max(0, RELEASE_MAX));
+    for (const o of due) {
       o.status = "queued";
-      o.releasedAt = Date.now();
+      o.releasedAt = now;
       o.holdReason = undefined;
-      released++;
       log(`${o.id} released (${where}): ${o.text.replace(/\s+/g, " ").slice(0, 60)}`);
     }
-    return released;
+    if (waiting.length > due.length) {
+      log(`${waiting.length - due.length} held post(s) left waiting: this turn releases ${RELEASE_MAX}`);
+    }
+    return due.length;
+  }
+
+  /** The lifetime this entry's origin gets. */
+  function holdLifetime(o: Outbound): number {
+    const origin = (o.origin || "unknown") as Origin;
+    return HOLD_TTL_MS > 0 ? HOLD_TTL_MS : holdLifetimeMs(origin, HOLD_LIFETIME_OVERRIDES);
+  }
+
+  function expired(o: Outbound, now: number): boolean {
+    if (o.status !== "held") return false;
+    return now - o.at > holdLifetime(o);
+  }
+
+  /** How long a hold has left, for the outbox listing. Nobody reads "held 21h" as an explanation. */
+  function holdClock(o: Outbound, now: number): string {
+    const lifetime = holdLifetime(o);
+    const heldFor = now - o.at;
+    const left = lifetime - heldFor;
+    return left <= 0
+      ? `held ${fmtDur(heldFor)} of ${fmtDur(lifetime)} - expired, will not be posted`
+      : `held ${fmtDur(heldFor)} of ${fmtDur(lifetime)}, ${fmtDur(left)} left; releases with a human turn (max ${RELEASE_MAX} per turn)`;
   }
 
   /** takeOutbox hands the bridge everything due: queued, or claimed long enough ago that the claim lapsed. */
   function takeOutbox(): Outbound[] {
     const now = Date.now();
+    expireHeld(now);
     const due = outbox.filter((o) => o.status === "queued" && (!o.claimedAt || now - o.claimedAt > OUTBOUND_CLAIM_MS));
     for (const o of due) {
       o.claimedAt = now;
@@ -1424,7 +1490,8 @@ export default function activate(pi: ExtensionAPI) {
               text: [
                 `Held in the outbox, NOT posted to Chat. This turn is ${gate.origin}-origin, and the figure rule for a turn nobody asked about says: ${entry.holdReason}.`,
                 gate.figures ? `figures in the post: ${gate.figures.matched.length} corroborated, ${gate.figures.unverified.length} not${gate.figures.noFigures ? " (the post states no number)" : ""}` : "",
-                "It goes out on its own if a human turn arrives. Otherwise either measure it in this turn and repost, or answer here.",
+                `It goes out on its own if a human turn arrives, and it is dropped if none does: ${holdClock(entry, Date.now())}. Otherwise either measure it in this turn and repost, or answer here.`,
+                "A human turn releases at most 3 held posts, oldest first, so a hold you want released soon is not guaranteed a slot.",
               ]
                 .filter(Boolean)
                 .join("\n"),
@@ -1466,7 +1533,13 @@ export default function activate(pi: ExtensionAPI) {
         return;
       }
       const lines = outbox.slice(-10).map((o) => {
-        const flags = [o.reason ? `${o.reason}/${o.origin || "?"}` : "", o.holdReason ? `held: ${o.holdReason}` : "", o.error ? o.error.slice(0, 50) : "", o.suppressedDuplicates ? `x${o.suppressedDuplicates + 1}` : ""]
+        const flags = [
+          o.reason ? `${o.reason}/${o.origin || "?"}` : "",
+          // An expired hold has nothing left to explain about the clock; its error already carries the lifetime.
+          o.status === "expired" ? o.error || "" : o.holdReason ? `held: ${o.holdReason} - ${holdClock(o, Date.now())}` : "",
+          o.status === "expired" ? "" : o.error ? o.error.slice(0, 50) : "",
+          o.suppressedDuplicates ? `x${o.suppressedDuplicates + 1}` : "",
+        ]
           .filter(Boolean)
           .join(" ");
         return `${o.id} ${o.status}${flags ? ` (${flags})` : ""} ${o.space} ${o.text.replace(/\s+/g, " ").slice(0, 50)}`;

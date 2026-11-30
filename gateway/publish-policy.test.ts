@@ -14,6 +14,8 @@ import {
   correctionNeedsHandle,
   duplicateOf,
   figuresOf,
+  holdLifetimeMs,
+  RELEASE_MAX_PER_TURN,
   looksLikeCorrection,
   reasonFromOrigin,
   resolveCorrection,
@@ -204,6 +206,21 @@ describe("resolveCorrection", () => {
     assert.equal(correctionNeedsHandle({ origin: "pulse", reason: "peer", text, thread: "spaces/sp1/threads/t9" }), false);
     assert.equal(correctionNeedsHandle({ origin: "pulse", reason: "correction", text }), false);
     assert.equal(correctionNeedsHandle({ origin: "pulse", reason: "peer", text: "Drift check: fleet clean, no restarts." }), false);
+  });
+  it("gives a hold the lifetime of the claim it is waiting on", () => {
+    // The only thing that releases a hold is a human turn, and the pinned window had 1 in 106 turns, so a
+    // day-long hold is a stale assertion delivered after the decision it was written for.
+    assert.equal(holdLifetimeMs("peer"), 90 * 60_000);
+    assert.equal(holdLifetimeMs("pulse"), 90 * 60_000);
+    assert.equal(holdLifetimeMs("resume"), 90 * 60_000);
+    assert.equal(holdLifetimeMs("schedule"), 6 * 3600_000, "a scheduled job's finding stays relevant a day");
+    assert.equal(holdLifetimeMs("human"), 24 * 3600_000);
+    assert.equal(holdLifetimeMs("unknown"), 24 * 3600_000);
+    assert.equal(RELEASE_MAX_PER_TURN, 3, "a human turn must not flush every suppressed post at once");
+    // The per-origin override is the operator's knob and the test seam: a 90-minute hold cannot be waited out.
+    assert.equal(holdLifetimeMs("pulse", { pulse: 250 }), 250);
+    assert.equal(holdLifetimeMs("pulse", { peer: 250 }), 90 * 60_000, "one origin's override does not leak");
+    assert.equal(holdLifetimeMs("peer", {}), 90 * 60_000);
   });
   it("recognises correction wording that arrived without a corrects", () => {
     // Every positive is the first characters of a real post in the 24h sample; the negatives are posts from

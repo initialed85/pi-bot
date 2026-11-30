@@ -16,7 +16,7 @@
 
 import { readFileSync } from "node:fs";
 
-import { checkFigures, classifyOrigin, correctionNeedsHandle, corroborates, decideReason, duplicateOf, resolveCorrection } from "../../gateway/publish-policy.ts";
+import { checkFigures, classifyOrigin, correctionNeedsHandle, corroborates, decideReason, duplicateOf, holdLifetimeMs, RELEASE_MAX_PER_TURN, resolveCorrection } from "../../gateway/publish-policy.ts";
 
 const DEFAULT_SESSIONS = "/root/.pi/agent/sessions";
 
@@ -128,14 +128,40 @@ function contentText(content) {
 
 const MODE = { figures: arg("figures", "hold"), corrections: arg("corrections", "thread"), dedupeMs: Number(arg("dedupe-ms", 300_000)) };
 const REFUSAL_CAP = Number(arg("correction-refusals", 2));
+/** Overrides the per-origin hold lifetime and the release cap, so the old rule can be measured against the new. */
+const HOLD_MS_OVERRIDE = Number(arg("hold-ms", 0));
+const RELEASE_CAP = Number(arg("release-max", RELEASE_MAX_PER_TURN));
 const outbox = [];
 const rows = [];
-const counters = { sent: 0, held: 0, refused: 0, duplicate: 0 };
+const counters = { sent: 0, held: 0, released: 0, expired: 0, refused: 0, duplicate: 0 };
+/**
+ * Holds are live objects, not a terminal verdict: a hold dies at its origin's lifetime and a human turn
+ * releases three at most. Without this the replay would report "9 held" as if all 9 eventually arrived, which
+ * is exactly the claim the lifetime was introduced to make false.
+ */
+const onHold = [];
+let lastTs = 0;
+/** How many posts each human turn actually released, so the burst the cap prevents is a number and not a fear. */
+const releasesPerTurn = [];
+
+function ageHoldsAndRelease(now, isHumanTurn) {
+  for (const row of onHold) {
+    if (row.verdict === "held" && now - row.atMs >= (HOLD_MS_OVERRIDE > 0 ? HOLD_MS_OVERRIDE : holdLifetimeMs(row.origin))) row.verdict = "expired";
+  }
+  if (!isHumanTurn) return;
+  const waiting = onHold.filter((row) => row.verdict === "held").sort((a, b) => a.atMs - b.atMs);
+  const due = waiting.slice(0, RELEASE_CAP);
+  if (due.length) releasesPerTurn.push(due.length);
+  for (const row of due) row.verdict = "released";
+}
 let unthreadedCount = 0;
 /** Refusals counted per turn (the turn object is the key), exactly as the gateway counts them. */
 const refusalsByTurn = new Map();
 
 for (const turn of turns) {
+  const turnAt = turn.ts || lastTs || Date.now();
+  lastTs = turnAt;
+  ageHoldsAndRelease(turnAt, turn.origin === "human");
   const figures = new Set();
   const calls = new Map();
   for (const item of turn.items) {
@@ -150,8 +176,10 @@ for (const turn of turns) {
       if (call.name === "chat_post") {
         const a = call.args || {};
         const verdict = gate({ turn, args: a, figures, at: item.ts || call.ts });
+        verdict.atMs = item.ts || call.ts || turnAt;
+        verdict.origin = turn.origin;
         rows.push(verdict);
-        counters[verdict.verdict]++;
+        if (verdict.verdict === "held") onHold.push(verdict);
         if (verdict.unthreaded) unthreadedCount++;
         continue;
       }
@@ -221,6 +249,11 @@ function gate({ turn, args, figures, at }) {
   };
 }
 
+// The verdict a post *ends* with is the one a person experiences: a hold either ages out or is released by a
+// human turn, so the counters are read off the final verdicts, not the ones the gate returned at call time.
+ageHoldsAndRelease(windowEnd, false);
+for (const row of rows) counters[row.verdict] = (counters[row.verdict] || 0) + 1;
+
 // ---------------------------------------------------------------- report
 
 const started = new Date(Math.min(...turns.map((t) => t.ts)));
@@ -260,13 +293,16 @@ if (asCsv) {
   for (const [k, v] of Object.entries(counters)) console.log(`  ${pad(k, 9)} ${v}`);
   const sentBefore = rows.length;
   console.log(`reads like a correction with no corrects: ${unthreadedCount} allowed after the per-turn refusal cap of ${REFUSAL_CAP} (see "refused" above)`);
-  console.log(`\nwould have reached the phone : ${counters.sent} of ${sentBefore}`);
-  console.log(`would not have reached it   : ${counters.held + counters.refused + counters.duplicate} (held ${counters.held}, refused ${counters.refused}, duplicate ${counters.duplicate})`);
+  const reached = counters.sent + counters.released;
+  console.log(`\nwould have reached the phone : ${reached} of ${sentBefore} (${counters.sent} at once, ${counters.released} released from a hold by a later human turn)`);
+  console.log(`would not have reached it   : ${counters.held + counters.expired + counters.refused + counters.duplicate} (refused ${counters.refused}, duplicate ${counters.duplicate}, expired ${counters.expired}, still held at the close ${counters.held})`);
+  if (releasesPerTurn.length) console.log(`  largest release in one human turn: ${Math.max(...releasesPerTurn)} across ${releasesPerTurn.length} releasing turn(s) (cap ${RELEASE_CAP})`);
+  if (counters.released) console.log(`  hold lifetimes used: peer/pulse/resume ${Math.round(holdLifetimeMs("pulse") / 60_000)}m, schedule ${holdLifetimeMs("schedule") / 3600_000}h, human/unknown 24h (--hold-ms=<n> overrides them)`);
   const byOrigin = {};
   for (const r of rows) {
     byOrigin[r.origin] = byOrigin[r.origin] || { total: 0, blocked: 0 };
     byOrigin[r.origin].total++;
-    if (r.verdict !== "sent") byOrigin[r.origin].blocked++;
+    if (r.verdict !== "sent" && r.verdict !== "released") byOrigin[r.origin].blocked++;
   }
   if (rows.length !== posts) console.log(`\nnote: ${posts - rows.length} chat_post call(s) had no tool result inside the window, so they are not replayed`);
   console.log("\nby turn origin");

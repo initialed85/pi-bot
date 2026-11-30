@@ -43,26 +43,29 @@ Before any number is published:
 ## What the gateway will not let you publish
 
 `chat_post` resolves `reason` from the origin of the running turn (`human|schedule|peer|correction`) and
-overrides a self-reported one. Measured on this session's own 24h transcript (the replay command below): 106
-turns, 90 of them started by a peer wake or an ambient pulse; 37 posts, every one of which volunteered a
-reason, and 7 of the 8 that said `manual` were machine-origin turns. 22 read like a correction of something
-said a median 8 minutes earlier - each one 8 minutes after the post immediately before it - and not one of
-them named what it corrected.
+overrides a self-reported one. In the pinned baseline window below: 106 turns, 90 of them started by a peer
+wake or an ambient pulse; 36 posts, every one volunteering a `reason`, and the machine-origin ones saying
+`manual` anyway.
 
-- A **peer- or pulse-origin** post is held unless a figure in it was produced by a tool call in that same turn
-  (gateway/publish-policy.ts, `PI_CHAT_PEER_FIGURES`). Held means unseen by anyone: it is released when a human
-  turn arrives.
-- A **correction** must pass `corrects:` - an outbox id, a Chat message name, or a thread - and is routed into
-  the thread of the post it corrects, never posted as a new root assertion. Every successful `chat_post`
-  reports both handles (`... Chat message: spaces/X/messages/Y (id Z)`) and the held/queued notes report the
-  outbox id, so the handle is always available in the transcript of the session that posted it. Correction
-  wording without a `corrects:` is not blocked; the tool result tells you it will land as a new assertion.
+- A **peer- or pulse-origin** post is held unless every figure in it was produced by a tool call in that same
+  turn on a live store (`PI_CHAT_PEER_FIGURES`). Held means nobody has seen it.
+- A **correction** must pass `corrects:` - an outbox id, a Chat message name, or a thread - and lands in that
+  thread instead of opening as a second root claim. 21 of the 36 posts used correction wording and none named a
+  target, so the requirement is enforced: correction wording from a machine turn with nothing named is
+  **refused**, twice per run and then allowed with a note. Every successful `chat_post` reports the handles
+  `corrects:` takes (`... Chat message: spaces/X/messages/Y (id Z)`), which is what makes a correction
+  survivable: the outbox is session memory, so after a restart a message name or thread still resolves and an
+  outbox id does not.
+- A **hold lives as long as its claim**: 90 min for peer/pulse/resume, 6 h for a scheduled finding, 24 h for a
+  figure a person asked for, and one human turn releases the oldest 3 (`PI_CHAT_HOLD_MS_*`,
+  `PI_CHAT_RELEASE_MAX`). A day-long hold is delivered after the decision it was written for, because the only
+  thing that releases a hold is a human turn and this session gets one in a hundred turns.
 - An **identical body within 5 minutes** collapses into the earlier post, including a retry aimed at a
-  different space.
+  different space. Rewording is not dedupe and is not meant to be.
 
-`node --experimental-strip-types eval/publish-policy/replay.mjs --since=24h --until=<ISO>` replays a transcript
-through these rules and prints what would have gone out - pin `--until` or the window slides. On the window that
-motivated them (2026-11-29T20:53Z -> 2026-11-30T12:51Z, 36 posts) it lets 6 through, holds 9 and refuses 21,
-and blocks none of the human-origin ones; with the knobs set to the old
+`node --experimental-strip-types eval/publish-policy/replay.mjs --since=2026-11-29T20:53:00Z --until=2026-11-30T12:51:00Z`
+replays the pinned baseline window - 10 of 36 posts reach the phone (6 at once, 4 released later), 4 expire as
+stale, 21 are refused, 0 are duplicates, and no human-origin post is blocked; with the knobs set to the old
 behaviour all 36 go out, so every block is attributable to a rule here. Change a threshold here, in the policy
 module, and the replay together.
+

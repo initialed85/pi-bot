@@ -7,7 +7,7 @@ of argued about.
 ```bash
 node --experimental-strip-types eval/publish-policy/replay.mjs [session.jsonl] \
   [--since=24h|--since=<ISO>] [--until=<ISO>] [--figures=hold|figures-only|off] [--corrections=thread|legacy] \
-  [--correction-refusals=<n>] [--dedupe-ms=0] [--csv]
+  [--correction-refusals=<n>] [--hold-ms=<n>] [--release-max=<n>] [--dedupe-ms=0] [--csv]
 ```
 
 With no path it takes the newest file under `/root/.pi/agent/sessions`. The transcript carries everything the
@@ -32,11 +32,21 @@ node --experimental-strip-types eval/publish-policy/replay.mjs \
 36 `chat_post` calls in 15h58m on this session's own transcript (106 turns: peer 54, pulse 36, human 13,
 schedule 2, pane 1):
 
-| setting | sent | held | refused | duplicate |
-|---|---|---|---|---|
-| gate off (`--figures=off --corrections=legacy --dedupe-ms=0 --correction-refusals=0`) | 36 | 0 | 0 | 0 |
-| `--corrections=legacy` (no handle demanded) | 10 | 26 | 0 | 0 |
-| defaults (`hold`, `thread`, 300 s, cap 2) | **6** | 9 | **21** | 0 |
+| setting | reached the phone | sent at once | released later | expired | held at close | refused | duplicate |
+|---|---|---|---|---|---|---|---|
+| gate off (`--figures=off --corrections=legacy --dedupe-ms=0 --correction-refusals=0`) | 36 | 36 | 0 | 0 | 0 | 0 | 0 |
+| `--corrections=legacy` (no handle demanded) | 10+ | 10 | - | - | - | 0 | 0 |
+| defaults (`hold`, `thread`, 300 s, refusal cap 2) | **10** | 6 | 4 | 4 | 1 | **21** | 0 |
+| defaults but a 24 h hold lifetime (`--hold-ms=86400000`) | 12 | 6 | 6 | **0** | 3 | 21 | 0 |
+
+The last two rows are the hold's own story, and they are why the lifetime is per origin (90 min peer/pulse/resume,
+6 h schedule, 24 h human) instead of a day for everything: the only thing that releases a hold is a human turn,
+and this window had 13 human turns in 106. With a day-long hold, **6 posts arrive after the fact and none are
+ever dropped** - "before Ed decides on warming" reaching the phone after the decision is the behaviour the gate
+exists to remove, deferred by 24 hours. With a 90-minute lifetime, 4 of those claims die as stale and 4 arrive
+while they are still news. The largest release one human turn produced here was 2, so the cap of 3 was not
+needed *in this window*; it is there because 9 held posts flushing at once is the burst this gate was built to
+prevent, arriving by the back door.
 
 Blocked by origin under the defaults: pulse 13/17, peer 17/18, **human 0/1**. No post is dropped - `refused`
 means the tool call came back with the rule and the handles it needs, `held` means it waits for a human turn.

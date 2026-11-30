@@ -254,26 +254,41 @@ PI_CHAT_OUTBOUND_POLL_MS=1500      # how often the bridge drains the outbox
 PI_CHAT_PEER_FIGURES=hold          # hold | figures-only | off - the rule for a peer- or pulse-origin post
 PI_CHAT_CORRECTIONS=thread         # thread | legacy - whether a correction must name what it corrects
 PI_CHAT_DEDUPE_MS=300000           # identical body inside this window collapses; 0 turns it off
-PI_CHAT_HOLD_TTL_MS=86400000       # how long a held post waits for the human turn that releases it
+PI_CHAT_HOLD_TTL_MS=0              # override every hold lifetime with one number (0 = use the per-origin default)
+PI_CHAT_HOLD_MS_PULSE=5400000      # per-origin override; also _PEER _RESUME _SCHEDULE _HUMAN
+PI_CHAT_RELEASE_MAX=3              # held posts one human turn may release, oldest first
 PI_CHAT_GATEWAY_LOG=1              # write each gate decision to stderr (the outbox record is the durable one)
 ```
 
 What the gateway decides before it queues, and why, is in `gateway/publish-policy.ts`. `chat_post` no longer
-accepts the model's account of why it is speaking: `reason` is one of `human|schedule|peer|correction` and is
+accepts the model's account of why it is speaking: `reason` is one of `human|schedule|peer|correction`,
 resolved from the origin of the running turn - the bridge's turn token for a human, Pi's `customType` for a
-peer wake (`pi-team-room-wake`), an ambient pulse (`pi-team-room-pulse`), a scheduled run (`schedule-run`) or
-an auto-resume (`auto-resume-prompt`). A peer- or pulse-origin post is **held** - not refused, not lost -
-unless a figure in it came from a tool call in that same turn whose input was a live store rather than the
-agent's own transcript. A correction needs `corrects:` and is routed into the thread of the post it corrects.
+peer wake (`pi-team-room-wake`), an ambient pulse (`pi-team-room-pulse`), a scheduled run (`schedule-run`) or an
+auto-resume (`auto-resume-prompt`); pi-team-room v0.3.0's own `turnOrigin` label is preferred when a pod is on
+it. Three rules then apply:
+
+- **A figure has to have been measured.** A peer- or pulse-origin post is **held** - not refused, not lost -
+  unless every number in it came from a tool call in that same turn whose input was a live store rather than
+  the agent's own transcript or its source.
+- **A correction has to name what it corrects.** `corrects:` takes an outbox id, a Chat message name or a
+  thread, and the post is routed there instead of opening as a second root assertion. Correction wording from a
+  machine turn with no target is refused - twice per run, then allowed with a note - because an optional
+  argument that 21 of 36 posts never supplied is not a mechanism. Every successful post returns both handles
+  `corrects:` takes, which is also what makes a correction possible after a compaction: the outbox is session
+  memory, so after a restart a `spaces/…/messages/…` or a thread still resolves and an outbox id does not.
+- **A hold has the lifetime of the claim it is waiting for.** 90 minutes for peer/pulse/resume, 6 hours for a
+  scheduled finding, a day for a figure a person asked for; a human turn releases the oldest 3 and the rest
+  keep their own deadline. The only thing that releases a hold is a human turn, and the baseline window had 13
+  of 106, so a day-long hold turns "before Ed decides on warming" into a stale post delivered after the
+  decision. `/chat-outbox` prints the clock on every hold and marks the ones that ran out `expired`, with the
+  lifetime and the origin in the sentence.
+
 `eval/publish-policy/replay.mjs` re-decides a transcript under these rules, calling the same functions rather
-than a copy of them. On the pinned baseline window (2026-11-29T20:53Z -> 2026-11-30T12:51Z, 36 posts) it lets
-6 through, holds 9, and refuses 21; it blocks no human-origin post,
-and holds nothing when the knobs are set to the old behaviour. A post that reads like a correction without
-naming `corrects:` is refused on a machine-origin turn (twice per run, then allowed with a note); every
-successful post returns the two handles `corrects:` takes
-(the Chat message name and the outbox id), and `turnOrigin` from pi-team-room v0.3.0 is preferred over the
-`customType` sniff when a pod is on it. The outbox is session memory: after a restart a correction can still
-name a `spaces/…/messages/…` or a thread, but not an outbox id that no longer exists.
+than a copy of them. On the pinned baseline window (2026-11-29T20:53Z -> 2026-11-30T12:51Z, 36 posts, 106
+turns): 10 reach the phone (6 at once, 4 released from a hold by a later human turn), 4 expire as stale, 21 are
+refused for correction wording with no target, 1 is still held when the window closes, 0 are duplicates, and no
+human-origin post is blocked. With the knobs set to the old behaviour all 36 go out, so every block is
+attributable to a rule above.
 
 The grant is per space and deliberately separate from the reply gate: being allowed to answer in a room
 is not being allowed to speak first in one. With `PI_CHAT_OUTBOUND_SPACES` empty the drain loop never

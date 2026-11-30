@@ -394,3 +394,29 @@ export function resolveCorrection(input: {
 export function figureRuleApplies(reason: Reason): boolean {
   return reason === "peer";
 }
+
+/**
+ * How long a held post stays worth releasing, by the origin of the turn that made it.
+ *
+ * A hold is not a queue with no deadline: the only thing that releases one is a human-origin turn, and in the
+ * pinned baseline window there was 1 human turn in 106. A day-long hold therefore delivers "before Ed decides
+ * on warming", "he reads it tonight" and the rest of that class as a stale assertion *after* the decision it
+ * was waiting for - the behaviour the gate exists to remove, just deferred. Peer- and pulse-origin claims about
+ * those subjects die in hours, so their lifetime is 90 minutes; a scheduled job's finding stays relevant across
+ * a day, so 6 hours; a figure a person asked for holds for the day. `overrides` is the operator's per-origin
+ * knob, which is also what makes the lifetime short enough to test.
+ */
+export function holdLifetimeMs(origin: Origin, overrides: Partial<Record<Origin, number>> = {}): number {
+  const fromEnv = overrides[origin];
+  if (Number.isFinite(fromEnv) && (fromEnv as number) > 0) return fromEnv as number;
+  if (origin === "peer" || origin === "pulse" || origin === "resume") return 90 * 60_000;
+  if (origin === "schedule") return 6 * 3600_000;
+  return 24 * 3600_000;
+}
+
+/**
+ * How many held posts one human turn may release. Releasing every one of them is the burst this gate was built
+ * to stop, arriving by the back door: nine held claims flushing onto a phone in a single turn is a worse
+ * version of the thing we removed, so a turn takes the oldest three and the rest keep their own deadlines.
+ */
+export const RELEASE_MAX_PER_TURN = 3;

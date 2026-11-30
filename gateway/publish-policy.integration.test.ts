@@ -5,143 +5,31 @@
  * comes from the running turn, a peer figure with nothing behind it is held instead of posted, a correction
  * lands in a thread, an identical retry collapses, and a human turn releases what was held.
  *
- * It boots the extension against a stub Pi, with no bridge and no Chat: the outbox is the seam. `takeOutbox`
- * (GET /v1/outbox) is what the bridge would have claimed, so "posted" here means "would have reached Ed's
- * phone", and "held" means "did not".
+ * It boots the real extension against a stub Pi (`outbox-harness.ts`), with no bridge and no Chat: the outbox
+ * is the seam. GET /v1/outbox is what the bridge would have claimed, so "posted" here means "would have
+ * reached Ed's phone", and "held" means "did not".
  *
  * Run: npm test
  */
 import assert from "node:assert/strict";
 import { after, before, beforeEach, describe, it } from "node:test";
+import { bootGateway, type Gateway } from "./outbox-harness.ts";
 
-// The gateway reads PI_CHAT_GATEWAY_* at module evaluation, so the environment has to be set before the
-// import. A static import would inherit this pod's real gateway settings (port 8090, already bound).
-const PORT_UNUSED_BY_ANYTHING = 18099;
-
-type Handler = (event: any, ctx: any) => Promise<any> | any;
-
-const PORT = PORT_UNUSED_BY_ANYTHING;
-const TOKEN = "integration-token";
-
-// The extension is inert without a token, and binds loopback by default.
-process.env.PI_CHAT_GATEWAY = "1";
-process.env.PI_CHAT_GATEWAY_TOKEN = TOKEN;
-process.env.PI_CHAT_GATEWAY_PORT = String(PORT);
-process.env.PI_CHAT_GATEWAY_BIND = "127.0.0.1";
-
-const handlers = new Map<string, Handler>();
-const tools = new Map<string, any>();
-const commands = new Map<string, any>();
-const sent: Array<{ text: string; opts?: any }> = [];
-
-const ctx = {
-  isIdle: () => true,
-  abort: () => {},
-  hasPendingMessages: () => false,
-  ui: { notify: () => {} },
-  model: { id: "test-model", provider: "test" },
-  getContextUsage: () => ({ tokens: 1000, contextWindow: 131072 }),
-};
-
-const stubPi = {
-  on(name: string, fn: Handler) {
-    handlers.set(name, fn);
-    return () => handlers.delete(name);
-  },
-  registerTool(def: any) {
-    tools.set(def.name, def);
-  },
-  registerCommand(name: string, def: any) {
-    commands.set(name, def);
-  },
-  sendUserMessage(text: string, opts?: any) {
-    sent.push({ text, opts });
-  },
-  getCommands() {
-    return [];
-  },
-  getSessionFile: () => undefined,
-  getSessionName: () => "integration",
-};
-
-const activate = (await import("./index.ts")).default;
-
-async function fire(name: string, event: any) {
-  const fn = handlers.get(name);
-  assert.ok(fn, `no handler for ${name}`);
-  await fn(event, ctx);
-}
-
-async function api(path: string, init?: RequestInit & { json?: any }) {
-  const response = await fetch(`http://127.0.0.1:${PORT}${path}`, {
-    ...init,
-    headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json", ...(init?.headers || {}) },
-    body: init?.json !== undefined ? JSON.stringify(init.json) : init?.body,
-  });
-  return { status: response.status, body: await response.json().catch(() => ({})) };
-}
-
-async function post(args: any) {
-  const tool = tools.get("chat_post");
-  assert.ok(tool, "chat_post is not registered");
-  const result = await tool.execute("call-1", args, undefined, undefined, ctx);
-  return { text: result.content?.[0]?.text || "", details: result.details || {} };
-}
-
-async function claimed(): Promise<any[]> {
-  const r = await api("/v1/outbox");
-  return r.body.items || [];
-}
-
-/**
- * A claim without an ack only lapses after 30 s and comes back, so clearing the queue between cases has to
- * finish the bridge's job rather than just take the items.
- */
-async function drain(): Promise<void> {
-  for (const item of await claimed()) {
-    await api(`/v1/outbox/${item.id}/ack`, { json: { ok: true, messageName: `spaces/test/messages/${item.id}` } });
-  }
-}
-
-let humanTurns = 0;
-/** Each human turn needs its own bridge turn id; the gateway folds a repeat of one onto the earlier turn. */
-function nextMarker() {
-  humanTurns++;
-  return `abc1234${humanTurns}`;
-}
-
-beforeEach(async () => {
-  // The outbox is module state, and a hold is released by the next human turn - which is the behaviour under
-  // test, so each case starts by finishing off what the last one left behind.
-  await drain();
-});
-
-/** A run started by an ambient pulse: nobody asked anything. */
-async function pulseTurn(text = "Team pulse (machine-wide shared context): - pi-ed (idle)") {
-  await fire("agent_start", {});
-  await fire("message_start", { message: { role: "user", customType: "pi-team-room-pulse", content: [{ type: "text", text }] } });
-}
-
-/** A tool call whose result is a real measurement from a running process. */
-async function measured(toolCallId: string, command: string, output: string) {
-  await fire("tool_execution_start", { toolCallId, toolName: "bash", args: { command } });
-  await fire("tool_execution_end", { toolCallId, toolName: "bash", isError: false, result: { content: [{ type: "text", text: output }] } });
-}
-
-async function humanTurn(text: string) {
-  await fire("agent_start", {});
-  await fire("message_start", { message: { role: "user", content: [{ type: "text", text: `[pi-chat:${nextMarker()}] initialed85 _ <e@example.com>: ${text}` }] } });
-}
+let gw: Gateway;
+const post = (args: any) => gw.post(args);
+const claimed = () => gw.claimed();
+const drain = () => gw.drain();
+const pulseTurn = (text?: string) => gw.pulseTurn(text);
+const humanTurn = (text: string) => gw.humanTurn(text);
+const measured = (id: string, command: string, output: string) => gw.measured(id, command, output);
+const nextMarker = () => gw.marker();
 
 before(async () => {
-  activate(stubPi as any);
-  await fire("session_start", { reason: "startup", info: { name: "integration" } });
-  // The server starts on session_start; give the listener a tick.
-  await new Promise((r) => setTimeout(r, 120));
+  gw = await bootGateway({ port: 18099, token: "integration-token", name: "integration" });
 });
 
 after(async () => {
-  await fire("session_shutdown", {});
+  await gw.shutdown();
 });
 
 describe("chat_post publish gate", () => {
@@ -261,6 +149,25 @@ describe("chat_post publish gate", () => {
     const items = await claimed();
     assert.equal(items.find((i) => i.text === text)?.thread, "spaces/sp1/threads/t88888", "the correction inherits the corrected post's thread from its outbox id alone");
   });
+  it("releases at most three held posts on one human turn, oldest first", async () => {
+    // Nine suppressed claims flushing onto a phone in a single turn is the burst this gate was built to stop,
+    // arriving by the back door, so a human turn takes three and the rest keep their own deadlines.
+    const texts = [1, 2, 3, 4].map((n) => `Hold cap check ${nextMarker()}: unmeasured claim number ${n}.`);
+    for (const text of texts) {
+      await pulseTurn();
+      const r = await post({ space: "spaces/sp1", text });
+      assert.equal(r.details.status, "held", text);
+    }
+    await humanTurn("what was waiting?");
+    const first = await claimed();
+    assert.equal(first.length, 3, `a human turn releases 3, got ${first.length}`);
+    assert.deepEqual(first.map((i) => i.text), texts.slice(0, 3), "oldest first");
+    await humanTurn("and the rest?");
+    const second = await claimed();
+    assert.equal(second.length, 1);
+    assert.equal(second[0].text, texts[3]);
+  });
+
   it("overrides a machine turn that claims reason human", async () => {
     await pulseTurn();
     const r = await post({ space: "spaces/sp1", reason: "human", text: "Deploy finished." });
