@@ -9,6 +9,11 @@
 //
 // Usage:
 //   node --experimental-strip-types eval/publish-policy/replay.mjs [session.jsonl] [--since=24h] [--csv]
+//   node --experimental-strip-types eval/publish-policy/replay.mjs "$PI_SESSION_FILE" --since=... --until=...
+//
+// With no path it picks the session with the most activity (see findLatestSession), not the newest file:
+// one-shot `pi --mode json` probes leave ~40 KB transcripts that would otherwise shadow a long session and make
+// a pinned baseline window come back empty.
 //
 // What it does not do: it cannot replay a *reply*, only the agent-initiated posts, and it uses the state the
 // transcript actually contains. A figure a turn measured in a tool result that has since been truncated by
@@ -70,8 +75,11 @@ function newTurn(origin, text, ts, marker) {
   turns.push(current);
 }
 
-for (const line of readFileSync(file, "utf8").split("\n")) {
+const allLines = readFileSync(file, "utf8").split("\n");
+let records = 0;
+for (const line of allLines) {
   if (!line.trim()) continue;
+  records++;
   let entry;
   try {
     entry = JSON.parse(line);
@@ -256,6 +264,15 @@ for (const row of rows) counters[row.verdict] = (counters[row.verdict] || 0) + 1
 
 // ---------------------------------------------------------------- report
 
+// An empty window is a fact about the window, not a crash. It happens whenever the chosen transcript has no
+// runs inside --since/--until, which is how a documented baseline silently stops being reproducible.
+if (turns.length === 0) {
+  console.error(`no turns in window: ${file}`);
+  console.error(`  looked for runs at ${new Date(cutoff).toISOString()} .. ${new Date(windowEnd).toISOString()}`);
+  console.error(`  the transcript has ${records} records; pass the session path explicitly, or widen --since`);
+  process.exit(1);
+}
+
 const started = new Date(Math.min(...turns.map((t) => t.ts)));
 const ended = new Date(Math.max(...turns.map((t) => t.ts)));
 console.log(`session   ${file}`);
@@ -327,18 +344,39 @@ function countBy(list) {
 }
 
 async function findLatestSession() {
-  const { readdirSync } = await import("node:fs");
-  let best = { ts: 0, path: "" };
+  const { readdirSync, statSync } = await import("node:fs");
+  // Newest file is the wrong answer: a subagent probe transcript written a minute ago has almost nothing in it,
+  // and a pinned window replayed against it reports an empty run. Rank by how much activity a transcript holds,
+  // and let an explicit path (or $PI_SESSION_FILE) always win.
+  if (process.env.PI_SESSION_FILE && exists(process.env.PI_SESSION_FILE)) return process.env.PI_SESSION_FILE;
+  let best = { size: 0, ts: 0, path: "" };
   for (const dir of safeList(DEFAULT_SESSIONS)) {
     for (const f of safeList(`${DEFAULT_SESSIONS}/${dir}`)) {
       if (!f.endsWith(".jsonl")) continue;
-      const stamp = Date.parse(f.slice(0, 24).replace(/-/g, (m) => m).replace(/^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})/, "$1T$2:$3:$4"));
       const path = `${DEFAULT_SESSIONS}/${dir}/${f}`;
+      const stamp = Date.parse(f.slice(0, 24).replace(/-/g, (m) => m).replace(/^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})/, "$1T$2:$3:$4"));
       const mtime = Number.isFinite(stamp) ? stamp : 0;
-      if (mtime >= best.ts) best = { ts: mtime, path };
+      const size = sizeOf(path);
+      if (size > best.size || (size === best.size && mtime >= best.ts)) best = { size, ts: mtime, path };
     }
   }
   return best.path;
+
+  function exists(p) {
+    try {
+      return statSync(p).isFile();
+    } catch {
+      return false;
+    }
+  }
+
+  function sizeOf(p) {
+    try {
+      return statSync(p).size;
+    } catch {
+      return 0;
+    }
+  }
 
   function safeList(p) {
     try {

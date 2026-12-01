@@ -29,26 +29,33 @@ node --experimental-strip-types eval/publish-policy/replay.mjs \
   --since=2026-11-29T20:53:00Z --until=2026-11-30T12:51:00Z
 ```
 
-36 `chat_post` calls in 15h58m on this session's own transcript (106 turns: peer 54, pulse 36, human 13,
-schedule 2, pane 1):
+36 `chat_post` calls in 15h58m on this session's own transcript (80 turns: peer 43, pulse 24, human 12, schedule 1). The
+same `--since` with **no** `--until` is an open window and keeps moving: as of `03:07Z` on 2026-12-01 it read 106 turns
+(peer 50, pulse 24, human 27, schedule 1, pane 1, unknown 3) and 40 posts, 13 of which reached the phone. Quote that one
+with its end time or not at all.
+
+With no transcript path and no `$PI_SESSION_FILE`, replay uses the **busiest** session rather than the newest file, and an
+empty window exits 1 with `no turns in window: <file>`. Both changed on 2026-12-01: a `pi --mode json` probe from another
+agent had landed in `~/.pi/agent/sessions/`, the newest-file rule picked it, the pinned window found no turns in it, and the
+report header died on `RangeError: Invalid time value` - which is also what a subagent child reported to a teammate, so the
+bug was real before it was fixed.
 
 | setting | reached the phone | sent at once | released later | expired | held at close | refused | duplicate |
 |---|---|---|---|---|---|---|---|
 | gate off (`--figures=off --corrections=legacy --dedupe-ms=0 --correction-refusals=0`) | 36 | 36 | 0 | 0 | 0 | 0 | 0 |
-| `--corrections=legacy` (no handle demanded) | 10+ | 10 | - | - | - | 0 | 0 |
+| `--corrections=legacy` (no handle demanded) | 20 | 10 | 10 | 11 | 5 | 0 | 0 |
 | defaults (`hold`, `thread`, 300 s, refusal cap 2) | **10** | 6 | 4 | 4 | 1 | **21** | 0 |
 | defaults but a 24 h hold lifetime (`--hold-ms=86400000`) | 12 | 6 | 6 | **0** | 3 | 21 | 0 |
 
 The last two rows are the hold's own story, and they are why the lifetime is per origin (90 min peer/pulse/resume,
-6 h schedule, 24 h human) instead of a day for everything: the only thing that releases a hold is a human turn,
-and this window had 13 human turns in 106. With a day-long hold, **6 posts arrive after the fact and none are
-ever dropped** - "before Ed decides on warming" reaching the phone after the decision is the behaviour the gate
+6 h schedule, 24 h human) instead of a day for everything: the only thing that releases a hold is a human turn, and this
+window had 12 human turns in 80. With a day-long hold, **6 posts arrive after the fact and none are ever dropped** - "before Ed decides on warming" reaching the phone after the decision is the behaviour the gate
 exists to remove, deferred by 24 hours. With a 90-minute lifetime, 4 of those claims die as stale and 4 arrive
 while they are still news. The largest release one human turn produced here was 2, so the cap of 3 was not
 needed *in this window*; it is there because 9 held posts flushing at once is the burst this gate was built to
 prevent, arriving by the back door.
 
-Blocked by origin under the defaults: pulse 13/17, peer 17/18, **human 0/1**. No post is dropped - `refused`
+Blocked by origin under the defaults: pulse 12/17, peer 14/18, **human 0/1**. No post is dropped - `refused`
 means the tool call came back with the rule and the handles it needs, `held` means it waits for a human turn.
 
 Where the claims in the 2026-11-30 audit land against this:

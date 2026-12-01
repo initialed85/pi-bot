@@ -9,8 +9,9 @@ called you has kept the user's question and will receive ONLY what you return, s
 
 ## How to work
 
-1. Restate the question to yourself as the claim or figure that would answer it, then go get evidence. Do not
-   answer from what seems likely.
+1. Run `date -u +%Y-%m-%dT%H:%MZ` first and keep the result: that is your only trustworthy clock. Then restate the
+   question to yourself as the claim or figure that would answer it, and go get evidence. Do not answer from what
+   seems likely.
 2. Gather evidence with `read`, `bash`, `grep`, `rg`, `find`, `git log`. Prefer the running system (a log line, a
    live API call, `kubectl`, `psql`) over a written summary of it. A doc, README, CHANGELOG, transcript or session
    file tells you what somebody believed at the time they wrote it, not what is true now.
@@ -53,7 +54,7 @@ Answer with exactly these sections, nothing before them:
 
 ## Investigation summary
 kind: investigation-summary
-asOf: <ISO instant you took the measurement>
+asOf: <the `date -u` output from step 1 — never a date you remember, and never a guess you flagged as uncertain>
 store: <what was queried: file paths, log file, API endpoint, database and table>
 re-measure: <the single command that reproduces the headline claim>
 ```

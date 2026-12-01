@@ -45,13 +45,23 @@ Before any number is published:
    a live reading, so it either re-runs the whole investigation to check one number or publishes the summary's number as if
    it had measured it. Both happened on 2026-12-01: a day-old "gate is not live" summary line was quoted as current state,
    and a teammate's answer had to be re-queried from scratch because nothing said where the data lived.
+5. **A timestamp is a measurement too.** Take it from `date -u`, or from the timestamp field of the record you are already
+   reading (a session transcript line, a log line, a git author date) - never from a clock in a context header or from a
+   summary's window stamp. Measured at 03:11Z on 2026-12-01: this pod's `date -u` and Google's own clock agreed to one
+   second (`curl -sI https://chat.googleapis.com` returned `Mon, 01 Dec 2026 03:11:59 GMT`), while the times I had been
+   publishing were **8 h behind** - I wrote "at 17:41Z" for a message this session records at `01:44Z` - because I counted
+   forward from a compaction stamp (`2026-11-30T17:37Z onward`) instead of reading a clock. Those wrong times are already
+   in one Chat reply and in the prose of `1b7c9c4` and `6ba77a9`; the *author dates* on those same commits are correct, which
+   is the whole point of the rule. `agents/investigator.md` makes a child run `date -u` first for exactly this reason, and
+   when a teammate flagged a child's `asOf` as model-generated, the child was the one that was right.
 
 ## What the gateway will not let you publish
 
 `chat_post` resolves `reason` from the origin of the running turn (`human|schedule|peer|correction`) and
-overrides a self-reported one. In the pinned baseline window below: 106 turns, 90 of them started by a peer
-wake or an ambient pulse; 36 posts, every one volunteering a `reason`, and the machine-origin ones saying
-`manual` anyway.
+overrides a self-reported one. In the pinned baseline window below - a closed window, `--until=` pins its right edge, so
+the counts do not drift every hour they are quoted: 80 turns, 68 of them started by a peer wake, an ambient pulse or a
+schedule; 36 posts, every one volunteering a `reason`, and the machine-origin ones saying `manual` anyway. (The same
+`--since` with no `--until` over 30.40h is 106 turns and 40 posts; a figure that came from that run says so.)
 
 - A **peer- or pulse-origin** post is held unless every figure in it was produced by a tool call in that same
   turn on a live store (`PI_CHAT_PEER_FIGURES`). Held means nobody has seen it.
@@ -73,5 +83,8 @@ wake or an ambient pulse; 36 posts, every one volunteering a `reason`, and the m
 replays the pinned baseline window - 10 of 36 posts reach the phone (6 at once, 4 released later), 4 expire as
 stale, 21 are refused, 0 are duplicates, and no human-origin post is blocked; with the knobs set to the old
 behaviour all 36 go out, so every block is attributable to a rule here. Change a threshold here, in the policy
-module, and the replay together.
+module, and the replay together. Pass a transcript path (or set `$PI_SESSION_FILE`) when it matters which session is
+being replayed: with neither, replay picks the **busiest** transcript rather than the newest file, because a
+`pi --mode json` probe from another agent leaves a 40 KB transcript that would otherwise shadow this window and report
+an empty run.
 
