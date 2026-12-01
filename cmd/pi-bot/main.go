@@ -26,6 +26,9 @@
 //	PI_CHAT_STATUS_MODE        patch | bubble | none (default patch: one message carries 👀 -> 🤔 ->
 //	                           the answer; bubble posts the answer separately and deletes the status
 //	                           message; none posts no status at all)
+//	PI_CHAT_RELAY_MODE         strict | off (default strict: a run's final text is not posted when the run was
+//	                           started by a peer wake, ambient pulse, schedule or auto-resume, and a mixed
+//	                           run's text is not posted into a room; off relays whatever settles)
 //	PI_CHAT_EYES               status glyph posted on receipt (default 👀; "none" disables the bubble)
 //	PI_CHAT_THINKING           status glyph while Pi works (default 🤔; "none" skips the edit)
 //	PI_CHAT_POLL_SECONDS       gateway turn poll interval (default 2)
@@ -459,6 +462,10 @@ func loadSettings() (settings, error) {
 	// while PI_CHAT_REPLY_GATE_MODE stays on enforce. "classify" is accepted as the original name for
 	// "enforce".
 	s.cfg.GateRoomRootMode = envDefault("PI_CHAT_GATE_ROOM_ROOT", "ignore")
+	// What a run's final block may be posted as. "strict" (default) never relays text from a run a peer wake,
+	// pulse, schedule or resume started, and never relays a mixed run's block into a room; "off" restores the
+	// behaviour that put 601 characters of internal closure prose in front of a room on 2026-12-01.
+	s.cfg.RelayMode = envDefault("PI_CHAT_RELAY_MODE", "strict")
 
 	// How much of the room the classifier is shown. Bounded rather than "everything we can read": the
 	// window is fetched newest-first and a 4B model's attention is the scarce thing, not the network. A

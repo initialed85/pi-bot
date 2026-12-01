@@ -117,6 +117,16 @@ type Config struct {
 	// keeping quiet. Room gating is inert when ReplyGateMode is off, because that is what creates the
 	// classifier.
 	GateRoomRootMode string
+	// RelayMode decides whether the bridge may post a run's final text when the run was not asked about by
+	// a person in the space it would land in:
+	//   "strict" (default) - never relay a machine-origin run (peer wake, ambient pulse, schedule, resume);
+	//                        relay a run that mixed machine work with a person's message only into the DM
+	//                        that asked, never into a room.
+	//   "off"              - relay whatever settles, which is the behaviour that put 601 characters of
+	//                        teammate-facing closure prose in front of a room on 2026-12-01.
+	// An unrecognised value lands on "strict": the failure mode of a typo here is silence, and the failure
+	// mode of a typo in the other direction is unasked-for text in front of people.
+	RelayMode string
 	// StatusMode decides what happens to the status bubble a turn gets:
 	//   "patch" (default)  - the bubble is rewritten in place, so one message carries 👀 -> 🤔 ->
 	//                        the answer. Nothing is deleted, which is what Ed asked for after
@@ -244,6 +254,7 @@ func DefaultConfig() Config {
 		MaxImages:             4,
 		GateRoomRootUntagged:  false,
 		GateRoomRootMode:      "ignore",
+		RelayMode:             "strict",
 		RequireMentionInRooms: true,
 		PrefixWithSender:      true,
 		ReplyGateMode:         "off",
@@ -270,6 +281,14 @@ func (c Config) withDefaults() Config {
 	default:
 		// New() logs this; a typo in a pod env var should not quietly change what the family sees.
 		d.StatusMode = DefaultConfig().StatusMode
+	}
+
+	switch strings.ToLower(strings.TrimSpace(c.RelayMode)) {
+	case "off", "all", "legacy":
+		d.RelayMode = "off"
+	case "":
+	default:
+		d.RelayMode = "strict"
 	}
 
 	switch strings.ToLower(strings.TrimSpace(c.DeliverAs)) {
@@ -436,6 +455,10 @@ type watch struct {
 	// bubble is the Chat message name the glyph is sitting in, carried on the watch so a recovered one
 	// can replace that same message with the late answer instead of posting a second notice.
 	bubble string
+	// dm records whether the space this watch belongs to is a direct message. A run that mixed machine work
+	// with a person's question is worth posting to the one person who asked; the same block dropped into a
+	// room full of people is the thing they complain about.
+	dm bool
 
 	// queued is how long the session took to start on the prompt after the bridge dispatched it. It is
 	// the part of "after" that no amount of model speed can fix, so it gets its own number instead of
@@ -1303,6 +1326,7 @@ func (b *Bridge) trackThread(base context.Context, promptID, turnID string, ev *
 		replyID:  clientID("reply-" + promptID),
 		statusID: clientID("status-" + promptID),
 		opened:   time.Now(),
+		dm:       ev.DM,
 	}
 	b.mu.Lock()
 	b.watches[ev.Space] = w
@@ -1320,6 +1344,7 @@ func (b *Bridge) trackThread(base context.Context, promptID, turnID string, ev *
 		StatusID: w.statusID,
 		User:     ev.UserEmail,
 		Asked:    truncate(ev.Prompt(), 160),
+		DM:       ev.DM,
 		Start:    time.Now(),
 		Expires:  time.Now().Add(3 * b.cfg.MaxWait),
 	})
@@ -1648,6 +1673,31 @@ func (b *Bridge) finish(w *watch, bubble string, turn gateway.Turn, elapsed time
 		b.setStatus(w, bubble, "⚠️ Pi finished a run without picking your message up. Send it again.")
 		b.log.Warn("settled turn does not carry our prompt", "prompt", w.promptID, "turn", turn.ID, "status", turn.Status)
 		b.recordTurn(w, "dropped", w.queued, elapsed)
+		return
+	}
+
+	// A run has one final block, and it is written for one thing. When that thing was a peer wake, an ambient
+	// pulse, a schedule or an auto-resume, posting the block into Chat is the bot butting in; when a person's
+	// message rode the same run, the block is just as likely to be the teammate-facing half. Measured
+	// 2026-12-01T03:53:58Z: a room question from Amy settled with 601 characters of internal closure prose
+	// because the run that picked it up had started for a home-ops wake. Silence costs a person a resend;
+	// a wrong relay costs the whole room a message they never asked for.
+	if b.cfg.RelayMode != "off" && turn.Origin != "" && turn.Origin != "human" {
+		askedHere := turn.HasInput(w.promptID) || turn.Mixed
+		b.log.Info("final text not relayed",
+			"turn", w.turnID, "origin", turn.Origin, "chars", len(text),
+			"space", w.space, "dm", w.dm, "personAsked", askedHere)
+		if askedHere && w.dm {
+			b.setStatus(w, bubble, "🤫 Pi was mid-job for a teammate when your message joined that run, so nothing was posted. Send it again and it gets its own answer.")
+		} else {
+			// The glyph retires quietly: in a room, an explanation of the silence is still a bot message.
+			b.setStatus(w, bubble, "👍")
+		}
+		if askedHere {
+			b.recordTurn(w, "suppressed_mixed", w.queued, elapsed)
+		} else {
+			b.recordTurn(w, "suppressed_internal", w.queued, elapsed)
+		}
 		return
 	}
 

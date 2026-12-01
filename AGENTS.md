@@ -80,6 +80,12 @@ schedule; 36 posts, every one volunteering a `reason`, and the machine-origin on
 - An **identical body within 5 minutes** collapses into the earlier post, including a retry aimed at a
   different space. Rewording is not dedupe and is not meant to be. The window is journaled too, so it does not
   reopen when the gateway reloads.
+- **Your final block does not reach Chat from a machine-origin turn at all** (`PI_CHAT_RELAY_MODE=strict`, the
+  default in the bridge): the text of a run started by a peer wake, an ambient pulse, a schedule or an
+  auto-resume is never posted, and a run that mixed machine work with a person's message is never posted into
+  a room. If something needs saying from such a turn, say it with `chat_post` and take the hold. The cause was
+  measured at 2026-12-01T03:53:58Z: Amy's room question (`cd71411570e1e483`) settled with 601 characters of
+  teammate-facing closure prose, because Pi merged her queued message into the run a home-ops wake had started.
 - **A restart costs a delay, not a post.** The outbox is replayed from `.local/outbox.jsonl`
   (`PI_CHAT_OUTBOX_FILE`) at activation, so a hold keeps its clock and its origin across a reload. One thing is
   deliberately not replayed: a post the bridge had claimed but never acked comes back **failed**, never

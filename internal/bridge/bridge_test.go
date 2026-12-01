@@ -1045,6 +1045,171 @@ func TestFinish_DoesNotDeliverAnAnswerThatIsNotOurs(t *testing.T) {
 	}
 }
 
+// The room leak, pinned. Measured 2026-12-01T03:53:58Z: turn cd71411570e1e483 - Amy's question about
+// Minecraft in a room shared with Ed - settled with 601 characters of closure prose that had been written
+// for a home-ops wake, because Pi merged her queued message into the run that wake had started. A run has
+// one final block and it belongs to one thing; when that thing is not the person in front of whom it would
+// land, the bridge keeps quiet. Silence costs a resend. A wrong relay costs the room a message nobody asked
+// for, and this is how it reads to them: "Wtf is with this robot butting in all the time".
+func TestFinish_DoesNotRelayAMachineRunIntoARoom(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	w := &watch{
+		promptID: "amyq1234567890ab",
+		turnID:   "amyq1234567890ab",
+		space:    "spaces/qi7VbgAAAAE",
+		thread:   "spaces/qi7VbgAAAAE/threads/yvEfC0lOth4",
+		replyID:  clientID("reply-amyq1234567890ab"),
+		statusID: clientID("status-amyq1234567890ab"),
+	}
+	internal := "home-ops' re-sync is closed - verified independently: investigator.md in pods pi-bot/maclet"
+	gw.setTurn("amyq1234567890ab", gateway.Turn{
+		ID:     "amyq1234567890ab",
+		Status: "settled",
+		Origin: "peer",
+		Text:   internal,
+		Last:   internal,
+		Inputs: []gateway.Input{{ID: "amyq1234567890ab", Text: "Where did we land on the Minecraft thing?"}},
+	})
+	b.finish(w, "spaces/qi7VbgAAAAE/messages/bubble-1", gw.turns["amyq1234567890ab"], time.Minute)
+
+	if n := countPostsContaining(chat.allPosts(), "re-sync is closed"); n != 0 {
+		t.Errorf("relayed a teammate closure into a room %d times: %v", n, chat.allPosts())
+	}
+	if got, _ := chat.patchOf("spaces/qi7VbgAAAAE/messages/bubble-1"); got != "\U0001f44d" {
+		t.Errorf("status bubble = %q, want the glyph retired quietly rather than left on \U0001f914", got)
+	}
+}
+
+// The same suppression in a DM tells the one person who is waiting, because there is no audience to protect
+// and being ignored is the worse failure.
+func TestFinish_MachineRunRidingAPersonsQuestionIsExplainedInADM(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	w := &watch{
+		promptID: "dmq1234567890abcd",
+		turnID:   "dmq1234567890abcd",
+		space:    "spaces/m4d90aAAAAE",
+		thread:   "spaces/m4d90aAAAAE/threads/dm1",
+		replyID:  clientID("reply-dmq1234567890abcd"),
+		statusID: clientID("status-dmq1234567890abcd"),
+		dm:       true,
+	}
+	gw.setTurn("dmq1234567890abcd", gateway.Turn{
+		ID:     "dmq1234567890abcd",
+		Status: "settled",
+		Origin: "peer",
+		Text:   "internal closure prose nobody in this DM asked about",
+		Last:   "internal closure prose nobody in this DM asked about",
+		Inputs: []gateway.Input{{ID: "dmq1234567890abcd", Text: "did the deploy land?"}},
+	})
+	b.finish(w, "spaces/m4d90aAAAAE/messages/bubble-2", gw.turns["dmq1234567890abcd"], time.Minute)
+
+	if n := countPostsContaining(chat.allPosts(), "internal closure prose"); n != 0 {
+		t.Errorf("posted the internal block into the DM %d times: %v", n, chat.allPosts())
+	}
+	if got, _ := chat.patchOf("spaces/m4d90aAAAAE/messages/bubble-2"); !strings.Contains(got, "mid-job for a teammate") {
+		t.Errorf("status bubble = %q, want the owner told why nothing landed", got)
+	}
+}
+
+// The gate must not swallow the ordinary case: a person asked, a run answered, the answer is posted.
+func TestFinish_RelayOfAHumanOriginTurnIsUntouched(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	w := &watch{
+		promptID: "okq1234567890abcd",
+		turnID:   "okq1234567890abcd",
+		space:    "spaces/qi7VbgAAAAE",
+		thread:   "spaces/qi7VbgAAAAE/threads/ok1",
+		replyID:  clientID("reply-okq1234567890abcd"),
+		statusID: clientID("status-okq1234567890abcd"),
+	}
+	answer := "Bedrock works through Geyser on the Java server at 192.168.1.111:19132."
+	gw.setTurn("okq1234567890abcd", gateway.Turn{
+		ID:     "okq1234567890abcd",
+		Status: "settled",
+		Origin: "human",
+		Text:   answer,
+		Last:   answer,
+		Inputs: []gateway.Input{{ID: "okq1234567890abcd", Text: "is it possible on the tablet?"}},
+	})
+	b.finish(w, "", gw.turns["okq1234567890abcd"], time.Minute)
+
+	if n := countPostsContaining(chat.allPosts(), "Geyser"); n != 1 {
+		t.Errorf("relayed the human turn's answer %d times, want 1: %v", n, chat.allPosts())
+	}
+}
+
+// A gateway that predates the origin field reports "", and must not be read as machine work: the relay rule
+// may only ever silence runs it can positively identify as nobody-asked-about.
+func TestFinish_AGatewayWithNoOriginFieldStillRelays(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	w := &watch{
+		promptID: "oldq1234567890abc",
+		turnID:   "oldq1234567890abc",
+		space:    "spaces/qi7VbgAAAAE",
+		thread:   "spaces/qi7VbgAAAAE/threads/old1",
+		replyID:  clientID("reply-oldq1234567890abc"),
+		statusID: clientID("status-oldq1234567890abc"),
+	}
+	answer := "the sprinklers finished at 06:36"
+	gw.setTurn("oldq1234567890abc", gateway.Turn{
+		ID: "oldq1234567890abc", Status: "settled", Text: answer, Last: answer,
+		Inputs: []gateway.Input{{ID: "oldq1234567890abc", Text: "did the left bank run?"}},
+	})
+	b.finish(w, "", gw.turns["oldq1234567890abc"], time.Minute)
+
+	if n := countPostsContaining(chat.allPosts(), "sprinklers finished"); n != 1 {
+		t.Errorf("an upgrade of only the gateway silenced people's answers %d times: %v", n, chat.allPosts())
+	}
+}
+
+// The knob that goes back to the old behaviour, so the rule is a decision and not a constant.
+func TestFinish_RelayModeOffRelaysWhateverSettles(t *testing.T) {
+	chat := &fakeChat{downloads: map[string][]byte{}}
+	gw := &fakeGateway{turns: map[string]gateway.Turn{}, state: gateway.State{Idle: true}}
+	cfg := fastConfig()
+	cfg.RelayMode = "off"
+	b := New(chat, gw, cfg, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	w := &watch{
+		promptID: "offq1234567890abc",
+		turnID:   "offq1234567890abc",
+		space:    "spaces/qi7VbgAAAAE",
+		thread:   "spaces/qi7VbgAAAAE/threads/off1",
+		replyID:  clientID("reply-offq1234567890abc"),
+		statusID: clientID("status-offq1234567890abc"),
+	}
+	internal := "home-ops' re-sync is closed - verified independently"
+	gw.setTurn("offq1234567890abc", gateway.Turn{
+		ID: "offq1234567890abc", Status: "settled", Origin: "peer", Text: internal, Last: internal,
+		Inputs: []gateway.Input{{ID: "offq1234567890abc", Text: "Where did we land on the Minecraft thing?"}},
+	})
+	b.finish(w, "", gw.turns["offq1234567890abc"], time.Minute)
+
+	if n := countPostsContaining(chat.allPosts(), "re-sync is closed"); n != 1 {
+		t.Errorf("PI_CHAT_RELAY_MODE=off should relay as before, got %d posts: %v", n, chat.allPosts())
+	}
+}
+
+func TestRelayModeDefaultsToStrictAndIgnoresTypos(t *testing.T) {
+	if got := DefaultConfig().RelayMode; got != "strict" {
+		t.Errorf("default RelayMode = %q, want strict: the safe side of a missing pod env var", got)
+	}
+	for _, in := range []string{"", "STRICT", "strict "} {
+		if got := (Config{RelayMode: in}).withDefaults().RelayMode; got != "strict" {
+			t.Errorf("withDefaults(%q) = %q, want strict", in, got)
+		}
+	}
+	// A typo lands on strict on purpose: the failure mode of a typo here is a quiet bridge, and the failure
+	// mode of a typo in the other direction is unasked-for text in front of people.
+	for _, in := range []string{"typo", "strict-ish", ""} {
+		if got := (Config{RelayMode: in}).withDefaults().RelayMode; got != "strict" {
+			t.Errorf("withDefaults(%q) = %q, want strict", in, got)
+		}
+	}
+	if got := (Config{RelayMode: "off"}).withDefaults().RelayMode; got != "off" {
+		t.Errorf("withDefaults(off) = %q, want off", got)
+	}
+}
+
 // The shipped message protocol, pinned. Changing the default is a decision about what Ed sees in a
 // thread, so it has to be made here rather than by accident.
 func TestDefaultMessageProtocol(t *testing.T) {
@@ -1566,6 +1731,7 @@ func TestWithDefaultsCarriesEveryConfigField(t *testing.T) {
 		RequireMentionInRooms: true,
 		GateRoomRootUntagged:  true,
 		GateRoomRootMode:      "enforce",
+		RelayMode:             "off",
 		StatusMode:            "patch",
 		DeliverAs:             "followUp",
 		BurstWindow:           45 * time.Second,

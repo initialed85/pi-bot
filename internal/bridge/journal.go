@@ -25,7 +25,11 @@ type pendingTurn struct {
 	Status   string    `json:"status_name,omitempty"` // the Chat message name holding the glyph
 	User     string    `json:"user,omitempty"`
 	Asked    string    `json:"asked,omitempty"`
-	Start    time.Time `json:"started"`
+	// DM is kept because the relay rule needs it: a run that mixed a person's message with machine work may
+	// be posted to the one person who asked, and must not be posted into a room. A recovered watch that has
+	// no record of this gets false, which is the conservative side.
+	DM    bool      `json:"dm,omitempty"`
+	Start time.Time `json:"started"`
 	// Expires keeps the journal bounded. An answer nobody produced is not owed forever; past this the
 	// record is dropped on the next load rather than recovered.
 	Expires time.Time `json:"expires"`
@@ -40,6 +44,7 @@ func (p *pendingTurn) watch() *watch {
 		replyID:  p.ReplyID,
 		statusID: p.StatusID,
 		bubble:   p.Status,
+		dm:       p.DM,
 	}
 }
 

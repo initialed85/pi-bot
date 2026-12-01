@@ -75,6 +75,13 @@ type Turn struct {
 	Model     string `json:"model"`
 	Error     string `json:"error"`
 	Progress  string `json:"progress"`
+	// Origin is who actually started the run, measured by the gateway: "human" for a Chat prompt or a pane
+	// keystroke, peer/pulse/schedule/resume for machine-injected work. A gateway that predates the field
+	// reports "", which the bridge treats as human so an upgrade cannot silence people's answers.
+	Origin string `json:"origin"`
+	// Mixed marks a run that served a person's Chat message and machine work at the same time, so its one
+	// final block can only be an answer to one of them.
+	Mixed bool `json:"mixed"`
 	// AnswerRejected is set when the gateway rejected the final assistant message as leaked
 	// tool-call markup. Gateways that predate that fix omit the field.
 	AnswerRejected string `json:"answerRejected"`

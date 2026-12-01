@@ -132,6 +132,15 @@ interface Turn {
   /** Pi's label for a machine-injected message (`pi-team-room-pulse`, `schedule-run`, …), kept so the
    *  origin stays auditable. */
   customType?: string;
+  /**
+   * True when one run carried both a person's Chat message and something nobody asked about (a peer wake, an
+   * ambient pulse, a schedule, an auto-resume). Pi merges a queued Chat message into whatever run starts next,
+   * so a single final block can only answer one of them. Measured 2026-12-01T03:53:58Z: Amy's room question
+   * (`cd71411570e1e483`) settled with 601 chars of teammate-facing closure prose, because the run that picked
+   * it up had started for a home-ops wake. The bridge reads this and stays quiet in a room rather than
+   * guessing which half of the run the block was written for.
+   */
+  mixed?: boolean;
   /** Refusals of unthreaded correction wording in this run, so the argument is bounded per turn. */
   correctionRefusals?: number;
   /** Turn-id fragments this message quoted from a bridge notice, newest run first. */
@@ -857,6 +866,9 @@ export default function activate(pi: ExtensionAPI) {
       if (customType || turnOrigin) {
         const origin = classifyOrigin({ customType, turnOrigin, text: textOf(message) });
         if (!active) active = openPaneTurn();
+        // A run that already carries a person's Chat message is now also serving a machine wake: the final
+        // block can belong to either, and posting the wrong one is what put internal prose in front of a room.
+        if (active.origin === "human" || active.inputs.some((input) => input.source === "chat")) active.mixed = true;
         active.origin = origin;
         active.customType = customType;
         log(`turn ${active.id} origin=${origin} (customType ${customType || "-"} turnOrigin ${turnOrigin || "-"})`);
@@ -901,6 +913,7 @@ export default function activate(pi: ExtensionAPI) {
       const owner = active!;
       // A human turn both sets the reason a post may claim and releases whatever the gate held: that is the
       // promise a hold makes, that the claim reaches a person rather than being lost.
+      if (owner.origin && owner.origin !== "human") owner.mixed = true;
       owner.origin = "human";
       const released = releaseHeld("human Chat turn");
       if (released) log(`${released} held post(s) released by a human turn`);
@@ -1124,6 +1137,8 @@ export default function activate(pi: ExtensionAPI) {
       startedAt: turn.startedAt,
       endedAt: turn.endedAt,
       refs: turn.refs,
+      origin: turn.origin,
+      mixed: turn.mixed,
       settledAt: turn.settledAt,
       turns: turn.turns,
       model: turn.model,
@@ -1243,6 +1258,12 @@ export default function activate(pi: ExtensionAPI) {
         at: Date.now(),
         source: "chat",
       });
+      // A prompt that arrived over the bridge IS a person asking, and this is the only place that knows it
+      // for certain: `message_start` sees the marker and returns early because this handler has already
+      // claimed the id, so an origin set here is the difference between "human" and `undefined` for most real
+      // Chat turns. The bridge will not relay a machine-origin run's text into a room, and that rule needs
+      // this line to mean anything.
+      turn.origin = "human";
       const busy = Boolean(active) && !ctxRef?.isIdle();
       // Only a steer joins the run that is going. A follow-up waits for it, so it keeps its own turn -
       // without that, every Chat message sent while Pi was busy got the same single answer.
