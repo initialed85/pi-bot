@@ -1163,6 +1163,35 @@ func TestFinish_AGatewayWithNoOriginFieldStillRelays(t *testing.T) {
 }
 
 // The knob that goes back to the old behaviour, so the rule is a decision and not a constant.
+// A run started by somebody at the keyboard is a human run, even when a Chat message folded into it: the
+// person in the DM is waiting on an answer, and the suppression message blames a teammate who was never
+// involved. Only the four machine origins (peer, pulse, schedule, resume) and "unknown" may silence a relay.
+func TestFinish_APaneRunThatCarriedAChatMessageStillRelays(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	w := &watch{
+		promptID: "pneq1234567890abc",
+		turnID:   "pneq1234567890abc",
+		space:    "spaces/m4d90aAAAAE",
+		dm:       true,
+		replyID:  clientID("reply-pneq1234567890abc"),
+		statusID: clientID("status-pneq1234567890abc"),
+	}
+	answer := "the gate verdicts are in decisions.log on the volume"
+	gw.setTurn("pneq1234567890abc", gateway.Turn{
+		ID: "pneq1234567890abc", Status: "settled", Origin: "pane",
+		Text: answer, Last: answer,
+		Inputs: []gateway.Input{{ID: "pneq1234567890abc", Text: "where do verdicts go?"}},
+	})
+	b.finish(w, "", gw.turns["pneq1234567890abc"], time.Minute)
+
+	if n := countPostsContaining(chat.allPosts(), "decisions.log"); n != 1 {
+		t.Errorf("relayed the pane run's answer %d times, want 1: %v", n, chat.allPosts())
+	}
+	if n := countPostsContaining(chat.allPosts(), "mid-job for a teammate"); n != 0 {
+		t.Errorf("told a waiting person a teammate had priority %d times, want 0: %v", n, chat.allPosts())
+	}
+}
+
 func TestFinish_RelayModeOffRelaysWhateverSettles(t *testing.T) {
 	chat := &fakeChat{downloads: map[string][]byte{}}
 	gw := &fakeGateway{turns: map[string]gateway.Turn{}, state: gateway.State{Idle: true}}

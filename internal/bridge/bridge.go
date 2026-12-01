@@ -1737,7 +1737,11 @@ func (b *Bridge) finish(w *watch, bubble string, turn gateway.Turn, elapsed time
 	// 2026-12-01T03:53:58Z: a room question from Amy settled with 601 characters of internal closure prose
 	// because the run that picked it up had started for a home-ops wake. Silence costs a person a resend;
 	// a wrong relay costs the whole room a message they never asked for.
-	if b.cfg.RelayMode != "off" && turn.Origin != "" && turn.Origin != "human" {
+	//
+	// "pane" is a person too: a run started at the keyboard can still be the one that swallows a queued Chat
+	// message, and suppressing it would tell somebody waiting in a DM that a teammate had priority when the
+	// truth is their own answer just did not travel. Relay it, and let the bubble-less room case stand.
+	if b.cfg.RelayMode != "off" && turn.Origin != "" && turn.Origin != "human" && turn.Origin != "pane" {
 		askedHere := turn.HasInput(w.promptID) || turn.Mixed
 		b.log.Info("final text not relayed",
 			"turn", w.turnID, "origin", turn.Origin, "chars", len(text),
