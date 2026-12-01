@@ -46,7 +46,7 @@
 // make sub-second progress updates pointless anyway.
 
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Type } from "typebox";
@@ -242,9 +242,29 @@ function journalAppend(entries: Outbound[]): string {
   }
 }
 
-/** journalLoad replays the file into the newest state of each id. A torn tail line is skipped, not fatal. */
+/**
+ * journalLoad replays the file into the newest state of each id. A torn tail line is skipped, not fatal.
+ *
+ * It also reports the journal's writability, because /v1/state is the only place that says so and a boot
+ * that cannot write its journal must not look healthy: journalState.ok starts false and only becomes true
+ * after an append, so a fresh boot with a perfectly writable file reported `writable: false` while holds
+ * were silently losing their durability.
+ */
 function journalLoad(): Outbound[] {
-  if (!existsSync(OUTBOX_FILE)) return [];
+  if (!existsSync(OUTBOX_FILE)) {
+    journalState.ok = false;
+    journalState.error = "";
+    journalState.records = 0;
+    return [];
+  }
+  try {
+    accessSync(OUTBOX_FILE, constants.W_OK);
+    journalState.ok = true;
+    journalState.error = "";
+  } catch (e: any) {
+    journalState.ok = false;
+    journalState.error = String(e?.message || e);
+  }
   const raw = readFileSync(OUTBOX_FILE, "utf8");
   const byId = new Map<string, Outbound>();
   let records = 0;
