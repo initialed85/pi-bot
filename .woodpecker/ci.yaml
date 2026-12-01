@@ -16,6 +16,14 @@ steps:
     image: docker.io/library/node:22-alpine
     commands:
       - node --version
+      # The gateway has exactly one runtime import outside `node:*`: `typebox`, for the parameter schema of
+      # the `chat_post` tool (`gateway/index.ts`). It is declared as a peerDependency because a live session
+      # already ships it - in an agent pod the repo's `node_modules` is a symlink onto pi's own install tree,
+      # which is why this suite is green locally and was red here since 5195510: this step starts from an
+      # empty container with no install of any kind. Not `npm ci`: the repo has no lockfile, and installing
+      # the declared peer set would pull the whole coding-agent package to check one schema builder.
+      # Pinned to what pi 1.7.0 resolves in the pods, so what is tested is what ships.
+      - npm install --no-save --no-audit --no-fund --silent typebox@1.3.27
       - npm run check
 
 when:

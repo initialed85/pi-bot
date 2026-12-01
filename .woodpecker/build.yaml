@@ -33,6 +33,13 @@ steps:
     image: docker.io/library/node:22-alpine
     commands:
       - node --version
+      # Same requirement as ./ci.yaml, and the same reason it belongs in this file too: publishing is gated on
+      # this step by `depends_on`, so a missing dependency here does not just report red, it keeps a green Go
+      # bridge from ever becoming an image (measured 2026-12-01: pi-bot@993c96a and bd5d155 produced no image,
+      # the first on the gofmt gate, the second here). `typebox` is the gateway's only runtime import outside
+      # `node:*`; it is a peerDependency because a live session ships it, and this container ships nothing -
+      # no install step, and no lockfile in the repo to `npm ci` against.
+      - npm install --no-save --no-audit --no-fund --silent typebox@1.3.27
       - npm run check
 
   - name: build-and-push
