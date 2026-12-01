@@ -16,15 +16,15 @@ import (
 // restarts mid-turn knows a turn exists but not whose message it answers, which is how a finished
 // answer ends up unread and a "working…" glyph stays up forever.
 type pendingTurn struct {
-	PromptID string    `json:"prompt_id"`
-	TurnID   string    `json:"turn_id"`
-	Space    string    `json:"space"`
-	Thread   string    `json:"thread,omitempty"`
-	ReplyID  string    `json:"reply_id,omitempty"`
-	StatusID string    `json:"status_id,omitempty"`
-	Status   string    `json:"status_name,omitempty"` // the Chat message name holding the glyph
-	User     string    `json:"user,omitempty"`
-	Asked    string    `json:"asked,omitempty"`
+	PromptID string `json:"prompt_id"`
+	TurnID   string `json:"turn_id"`
+	Space    string `json:"space"`
+	Thread   string `json:"thread,omitempty"`
+	ReplyID  string `json:"reply_id,omitempty"`
+	StatusID string `json:"status_id,omitempty"`
+	Status   string `json:"status_name,omitempty"` // the Chat message name holding the glyph
+	User     string `json:"user,omitempty"`
+	Asked    string `json:"asked,omitempty"`
 	// DM is kept because the relay rule needs it: a run that mixed a person's message with machine work may
 	// be posted to the one person who asked, and must not be posted into a room. A recovered watch that has
 	// no record of this gets false, which is the conservative side.
