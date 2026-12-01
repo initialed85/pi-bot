@@ -39,6 +39,12 @@ Before any number is published:
    about **files**, not about behaviour, and it does not get published. (`581 warm spends` was 291 toolResults
    plus 254 assistant messages of this agent's own prose saying `cache_warm`.)
 3. Say which store counted what, in the post itself: `581 in bridge decisions.log over 24h`, not `581`.
+4. **A written summary declares itself a summary.** Any file that records what was found rather than what is running gets a
+   front block: `kind: investigation-summary`, `asOf:` (the moment the measurement was taken), `store:` (what was queried),
+   and `re-measure: <the one command>` if the claim is time-sensitive. Without `kind:` a reader cannot tell a summary from
+   a live reading, so it either re-runs the whole investigation to check one number or publishes the summary's number as if
+   it had measured it. Both happened on 2026-12-01: a day-old "gate is not live" summary line was quoted as current state,
+   and a teammate's answer had to be re-queried from scratch because nothing said where the data lived.
 
 ## What the gateway will not let you publish
 
