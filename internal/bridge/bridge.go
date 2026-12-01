@@ -19,6 +19,7 @@ import (
 	"log/slog"
 	"mime"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -127,6 +128,12 @@ type Config struct {
 	// An unrecognised value lands on "strict": the failure mode of a typo here is silence, and the failure
 	// mode of a typo in the other direction is unasked-for text in front of people.
 	RelayMode string
+	// SilentSpaces are spaces the bot stays out of: nothing from them is forwarded to Pi and nothing is
+	// posted into them. Per space on purpose - AllowGroup shuts every room, and the ask was for one
+	// (Ed, 2026-12-01T04:45Z, in spaces/qi7VbgAAAAE: "reconfigure yourself or make a code change such that
+	// you stay out of this channel for now"). The DM and every other space keep working.
+	SilentSpaces []string
+	Silent       map[string]bool
 	// StatusMode decides what happens to the status bubble a turn gets:
 	//   "patch" (default)  - the bubble is rewritten in place, so one message carries 👀 -> 🤔 ->
 	//                        the answer. Nothing is deleted, which is what Ed asked for after
@@ -255,6 +262,8 @@ func DefaultConfig() Config {
 		GateRoomRootUntagged:  false,
 		GateRoomRootMode:      "ignore",
 		RelayMode:             "strict",
+		SilentSpaces:          nil,
+		Silent:                map[string]bool{},
 		RequireMentionInRooms: true,
 		PrefixWithSender:      true,
 		ReplyGateMode:         "off",
@@ -290,6 +299,18 @@ func (c Config) withDefaults() Config {
 	default:
 		d.RelayMode = "strict"
 	}
+	// A mute list is built once, trimmed, and empty entries dropped: an empty space id must not match the
+	// spaces the bridge has no id for, which would silence the bot everywhere.
+	if len(c.SilentSpaces) > 0 {
+		d.SilentSpaces = c.SilentSpaces
+	}
+	silent := map[string]bool{}
+	for _, s := range d.SilentSpaces {
+		if s = strings.TrimSpace(s); s != "" {
+			silent[s] = true
+		}
+	}
+	d.Silent = silent
 
 	switch strings.ToLower(strings.TrimSpace(c.DeliverAs)) {
 	case "followup", "queue", "queued":
@@ -485,6 +506,21 @@ func New(chat Chat, gw Gateway, cfg Config, log *slog.Logger) *Bridge {
 			"value", cfg.GateRoomRootMode, "valid", "ignore|dry-run|enforce")
 	}
 	resolved := cfg.withDefaults()
+	// Two switches change what a person sees in a thread, so the boot line says which way they landed: a typo
+	// in a pod env var should not quietly decide that the bot stops answering, or that it keeps answering in
+	// a room it was told to leave.
+	if resolved.RelayMode == "off" {
+		// `off` is the operator choosing the old behaviour, and the boot log should say what that costs.
+		log.Warn("relay mode is off: every settled run posts its final block, including a run a peer wake, an ambient pulse or a schedule started")
+	}
+	if len(resolved.Silent) > 0 {
+		names := make([]string, 0, len(resolved.Silent))
+		for s := range resolved.Silent {
+			names = append(names, s)
+		}
+		slices.Sort(names)
+		log.Info("spaces muted: nothing from them is forwarded, and nothing is posted into them", "spaces", strings.Join(names, ","))
+	}
 	var gate chatgate.Classifier = resolved.ReplyGate
 	if resolved.ReplyGateMode != "off" && gate == nil {
 		gate = chatgate.New(resolved.ReplyGateEndpoint, resolved.ReplyGateModel, resolved.ReplyGateTimeout).
@@ -872,6 +908,16 @@ func (b *Bridge) onMessage(ctx context.Context, ev *chatmsg.Event) error {
 		// Deliberately silent: a bot that answers strangers tells them the door is here.
 		return nil
 	}
+	// A muted space is checked before anything expensive and before anything that speaks: no gate call, no
+	// context read, no thread marking, no glyph, and no prompt - forwarding a message whose answer has
+	// nowhere to go spends a turn for nothing. An @mention is not an exception: answering a mention in a
+	// room the bot was told to leave is still the bot speaking in that room. And because nothing reaches
+	// Pi, the agent cannot reopen the channel by deciding to reply.
+	if b.silent(ev.Space) {
+		b.log.Info("space is muted; nothing forwarded or posted",
+			"space", ev.Space, "thread", ev.Thread, "dm", ev.DM, "mentioned", ev.Mentioned, "message", ev.MessageName)
+		return nil
+	}
 	if !ev.DM && ev.Mentioned {
 		b.markPiThread(ev.Thread)
 	}
@@ -968,6 +1014,15 @@ func (b *Bridge) onMessage(ctx context.Context, ev *chatmsg.Event) error {
 	}
 	b.trackThread(ctx, turnID, canonicalTurn(resp, turnID), ev, replyThread)
 	return nil
+}
+
+// silent reports a space the bot has been told to stay out of. An empty space id never matches: a typo in
+// PI_CHAT_SILENT_SPACES should cost a room that stays chatty, not a DM that stops being answered.
+func (b *Bridge) silent(space string) bool {
+	if space == "" || len(b.cfg.Silent) == 0 {
+		return false
+	}
+	return b.cfg.Silent[space]
 }
 
 // deliverAsFor picks the delivery mode for a plain message. It answers "steer" only when a run for this

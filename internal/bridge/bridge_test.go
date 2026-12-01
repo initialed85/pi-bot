@@ -1210,6 +1210,69 @@ func TestRelayModeDefaultsToStrictAndIgnoresTypos(t *testing.T) {
 	}
 }
 
+// Ed's ask on 2026-12-01T04:45Z, as a per-space switch rather than a global one: "reconfigure yourself or
+// make a code change such that you stay out of this channel for now". The mute is decided at ingress, so
+// nothing downstream can undo it - no gate call, no context read, no prompt, no glyph, and no answer.
+// A mention is not an exception: answering an @ in a room the bot was told to leave is the bot speaking in
+// that room, which is the thing that was asked to stop.
+func TestHandle_MutedSpaceTakesNothingEvenWhenMentioned(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	b.cfg.Allowlist = append(b.cfg.Allowlist, "member@example.com")
+	b.cfg.Silent = map[string]bool{"spaces/qi7VbgAAAAE": true}
+	if err := b.Handle(context.Background(), "id-muted-mention", fixtureBytes(t, "room_mention.json")); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	b.Wait()
+	if gw.promptCount() != 0 {
+		t.Errorf("a muted space forwarded %d prompts, want 0", gw.promptCount())
+	}
+	if chat.postCount() != 0 {
+		t.Errorf("a muted space got %d posts, want 0: %v", chat.postCount(), chat.allPosts())
+	}
+}
+
+// The point of per-space over global: PI_CHAT_ALLOW_GROUP-style switches shut every room, and the ask was
+// for one. The DM of the person who asked must keep working while the room is muted.
+func TestHandle_MutingOneSpaceLeavesTheDMWorking(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	b.cfg.Silent = map[string]bool{"spaces/qi7VbgAAAAE": true}
+	raw := withText(t, fixtureBytes(t, "dm_message.json"), "is the deploy up?")
+	if err := b.Handle(context.Background(), "id-dm-while-room-muted", raw); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	prompt := gw.lastPrompt()
+	if prompt.ID == "" {
+		b.Wait()
+		t.Fatalf("the DM stopped working along with the muted room: prompts=%d", gw.promptCount())
+	}
+	gw.settle(prompt.ID, "yes, pinned and healthy")
+	b.Wait()
+	if text, _, ok := chat.lastPost(); !ok || text != "yes, pinned and healthy" {
+		t.Errorf("DM answer = %q (ok=%v), want it delivered while the other space is muted", text, ok)
+	}
+}
+
+// A mute list is written by a human in a ConfigMap. An empty entry must not match the spaces that have no
+// id, which would silence the bot everywhere, and padding must not make a real entry miss.
+func TestSilentSpacesAreTrimmedAndAnEmptyNameMutesNothing(t *testing.T) {
+	d := (Config{SilentSpaces: []string{" spaces/qi7VbgAAAAE ", "", "   "}}).withDefaults()
+	if !d.Silent["spaces/qi7VbgAAAAE"] {
+		t.Errorf("padded entry did not survive withDefaults: %#v", d.Silent)
+	}
+	if _, ok := d.Silent[""]; ok {
+		t.Errorf("an empty entry became a mute-everything rule: %#v", d.Silent)
+	}
+	chat := &fakeChat{downloads: map[string][]byte{}}
+	gwc := &fakeGateway{turns: map[string]gateway.Turn{}, state: gateway.State{Idle: true}}
+	b := New(chat, gwc, (Config{SilentSpaces: []string{""}}).withDefaults(), nil)
+	if b.silent("") {
+		t.Errorf("an empty space id matched the mute list")
+	}
+	if b.silent("spaces/qi7VbgAAAAE") {
+		t.Errorf("a mute list of one empty entry muted a real space")
+	}
+}
+
 // The shipped message protocol, pinned. Changing the default is a decision about what Ed sees in a
 // thread, so it has to be made here rather than by accident.
 func TestDefaultMessageProtocol(t *testing.T) {
@@ -1732,6 +1795,8 @@ func TestWithDefaultsCarriesEveryConfigField(t *testing.T) {
 		GateRoomRootUntagged:  true,
 		GateRoomRootMode:      "enforce",
 		RelayMode:             "off",
+		SilentSpaces:          []string{"spaces/MUTED"},
+		Silent:                map[string]bool{"spaces/MUTED": true},
 		StatusMode:            "patch",
 		DeliverAs:             "followUp",
 		BurstWindow:           45 * time.Second,

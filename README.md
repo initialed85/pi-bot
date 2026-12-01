@@ -106,6 +106,8 @@ PI_CHAT_REPLY_GATE_MODEL=unsloth/gemma-4-E4B-it-GGUF:IQ4_XS
 PI_CHAT_REPLY_GATE_TIMEOUT_SECONDS=3            # deadline for the first attempt
 PI_CHAT_REPLY_GATE_ATTEMPT_MS=3000,6000,12000   # every attempt; unset means double the previous one
 PI_CHAT_GATE_ROOM_ROOT=ignore      # ignore | dry-run | classify: what an untagged new room message gets
+PI_CHAT_SILENT_SPACES=             # comma-separated spaces the bot stays out of: nothing forwarded, nothing posted
+PI_CHAT_RELAY_MODE=strict          # strict | off: whether a run's final block may be posted to Chat at all
 PI_CHAT_GATE_KEEPALIVE_MINUTES=5   # re-warm the endpoint this often; "off" warms at boot only
 PI_CHAT_GATE_CONTEXT_MESSAGES=12   # how many messages of the room to show the classifier
 PI_CHAT_GATE_CONTEXT_CHARS=1500    # and the character budget that caps it
@@ -134,6 +136,23 @@ changed the behaviour people were already relying on. `PI_CHAT_REPLY_GATE_MODE=e
 `PI_CHAT_GATE_ROOM_ROOT=dry-run` is the shape that measures a room while every flow that already gates
 keeps gating. `TestRoomDryRunDoesNotDowngradeFlowsThatAlreadyGate` is the test for that.
 An untagged group thread is eligible only if it already contains an @pi-chat mention.
+
+Two switches decide whether the bot speaks at all, and both exist because of the same afternoon
+(2026-12-01, `spaces/qi7VbgAAAAE`):
+
+- `PI_CHAT_RELAY_MODE=strict` (default) relays a run's final block only when a person in that space started
+  the run. A run started by a peer wake, an ambient pulse, a schedule or an auto-resume never posts its text
+  anywhere, and a run that mixed machine work with a person's queued message posts only into the DM of the
+  person who asked - in a room the status glyph just retires to `👍` and no message is added. `off` restores
+  the behaviour that put 601 characters of teammate-facing closure prose in front of three people at
+  03:53:58Z. The gateway supplies `origin` and `mixed` on every turn for this; see
+  `gateway/relay-origin.integration.test.ts`.
+- `PI_CHAT_SILENT_SPACES` mutes whole spaces, per space, which is what Ed asked for afterwards: "reconfigure
+  yourself or make a code change such that you stay out of this channel for now". A muted space is decided at
+  ingress: no gate call, no context read, no thread marking, no prompt, no status glyph, no answer, and no
+  `chat_post` even if the space is also in `PI_CHAT_OUTBOUND_SPACES`. An @mention does not unlock it - answering
+  a mention in a room the bot was told to leave is still speaking in that room. The DM and every other space
+  keep working, which is the difference between this and the blunt switches above it.
 
 When `PI_CHAT_USER_LISTENER=on` and the OAuth credential is mounted, every room decision is made with the
 conversation in front of it: the bridge reads a bounded window of the space (newest-first from the API,

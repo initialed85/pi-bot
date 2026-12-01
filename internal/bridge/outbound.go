@@ -152,6 +152,13 @@ func (b *Bridge) postOutbound(ctx context.Context, client outboxClient, o gatewa
 		b.failOutbound(ctx, client, o, fmt.Sprintf("space %s is not in PI_CHAT_OUTBOUND_SPACES", o.Space), true)
 		return false
 	}
+	if b.silent(o.Space) {
+		// The same refusal the ingress path makes, named here so an agent that tried to speak is told why in
+		// the tool result rather than watching a post disappear: the space was muted by a person, and the
+		// answer belongs in the DM that is not muted.
+		b.failOutbound(ctx, client, o, fmt.Sprintf("space %s is muted for the bot (PI_CHAT_SILENT_SPACES); post in the DM instead", o.Space), true)
+		return false
+	}
 	limit := b.cfg.OutboundMaxChars
 	if limit <= 0 {
 		limit = DefaultConfig().OutboundMaxChars

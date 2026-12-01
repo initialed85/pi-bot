@@ -166,6 +166,29 @@ func TestOutboundRefusesASpaceNobodyGranted(t *testing.T) {
 	}
 }
 
+// A space can be granted for outbound posting and still be muted by a person. The mute wins, and the agent
+// is told so through the failed post rather than watching a message vanish: it has to move the answer to a
+// space that is allowed to hear it.
+func TestOutboundRefusesAMutedSpaceEvenWhenItIsGranted(t *testing.T) {
+	b, chat, gw := outboundBridge(t, "spaces/GRANTED", "spaces/MUTED")
+	b.cfg.Silent = map[string]bool{"spaces/MUTED": true}
+	gw.queue(gateway.Outbound{ID: "ob-muted", Space: "spaces/MUTED", Text: "I will just speak in the room I was told to leave."})
+
+	if posted := b.drainOutbox(context.Background()); posted != 0 {
+		t.Fatalf("posted = %d, want 0 from a muted space", posted)
+	}
+	if chat.postCount() != 0 {
+		t.Errorf("the bridge posted %d messages into a muted space: %v", chat.postCount(), chat.allPosts())
+	}
+	acks := gw.acknowledgements()
+	if len(acks) != 1 || acks[0].ok {
+		t.Fatalf("acks = %+v, want one failure that names the mute", acks)
+	}
+	if !strings.Contains(acks[0].error, "PI_CHAT_SILENT_SPACES") {
+		t.Errorf("refusal does not tell the agent which knob to ask about: %q", acks[0].error)
+	}
+}
+
 func TestOutboundCapsTheHour(t *testing.T) {
 	b, chat, gw := outboundBridge(t, "spaces/GRANTED")
 	b.cfg.OutboundPerHour = 2
