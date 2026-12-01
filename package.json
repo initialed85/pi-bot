@@ -12,7 +12,7 @@
   },
   "scripts": {
     "check": "node --experimental-strip-types --check gateway/index.ts && npm test",
-    "test": "node --experimental-strip-types --test gateway/publish-policy.test.ts",
+    "test": "node --experimental-strip-types --test gateway/*.test.ts",
     "test:gateway": "node --experimental-strip-types --test gateway/publish-policy.test.ts gateway/publish-policy.integration.test.ts gateway/publish-hold.integration.test.ts",
     "test:all": "node --experimental-strip-types --test gateway/*.test.ts"
   },
