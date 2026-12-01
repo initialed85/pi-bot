@@ -16,6 +16,9 @@
     "test:gateway": "node --experimental-strip-types --test gateway/publish-policy.test.ts gateway/publish-policy.integration.test.ts gateway/publish-hold.integration.test.ts",
     "test:all": "node --experimental-strip-types --test gateway/*.test.ts"
   },
+  "dependencies": {
+    "typebox": "1.3.27"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
     "@earendil-works/pi-ai": "*",
