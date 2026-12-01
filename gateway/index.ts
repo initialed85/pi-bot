@@ -23,7 +23,11 @@
 //   POST /v1/abort         abort the active run
 //   POST /v1/command       {name, args} -> run a slash command in this session
 //   GET  /v1/turns         recent turns (newest first)
-//   GET  /v1/turns/:id     one turn: status, streamed text, tool trail, final text
+//   GET  /v1/turns/:id     one turn: status, streamed text, tool trail, final text, and the two fields the
+//                          bridge's relay rule reads - `origin` (who started the run, measured, never asked)
+//                          and `mixed` (a machine wake rode a person's run). An outbound entry also carries
+//                          `gateOrigin`: what the publish gate treated the run as, which differs from
+//                          `origin` only when mixed.
 //   POST /v1/outbound      {space, thread?, text, reason?, corrects?} -> 202 {id, status}; holds an
 //                         agent-initiated post for the bridge to send (the bridge is the only writer to
 //                         Chat). `reason` is the enum human|schedule|peer|correction, and the gateway
@@ -55,7 +59,10 @@ import {
   decideReason,
   duplicateOf,
   figuresOf,
+  gateOrigin,
   holdLifetimeMs,
+  isOriginNeutral,
+  isPersonOrigin,
   looksLikeCorrection,
   RELEASE_MAX_PER_TURN,
   resolveCorrection,
@@ -143,6 +150,13 @@ interface Turn {
   mixed?: boolean;
   /** Refusals of unthreaded correction wording in this run, so the argument is bounded per turn. */
   correctionRefusals?: number;
+  /**
+   * True while the turn is only a `pane` placeholder that `agent_start` opened before the first message
+   * arrived - which is the normal order in Pi (agent_start, turn_start, then message_start). It distinguishes
+   * "nobody had claimed this run yet" from "a person at the keyboard is running it", so a wake that *starts*
+   * a run still owns its origin, while a wake that lands on a person's run only marks it mixed.
+   */
+  placeholder?: boolean;
   /** Turn-id fragments this message quoted from a bridge notice, newest run first. */
   refs?: string[];
   turns: number;
@@ -350,6 +364,12 @@ interface Outbound {
   claimedAt?: number;
   /** Where the run that posted this actually came from, and what it claimed. */
   origin?: Origin;
+  /**
+   * What the *gate* treated it as. Equal to `origin` except on a mixed run, where a person opened the run and
+   * a wake rode it: the post is gated as machine work, and a held post of that kind should die on a machine
+   * hold lifetime (90 min) rather than sit for a day behind a claim nobody is waiting on.
+   */
+  gateOrigin?: Origin;
   reasonClaimed?: string;
   reasonNote?: string;
   /** Outbox id or Chat message name of the post a correction corrects. */
@@ -548,6 +568,8 @@ export default function activate(pi: ExtensionAPI) {
     /** The gate's decision. "held" is queued but never claimed by the bridge until a human turn releases it. */
     gateStatus?: "queued" | "held";
     holdReason?: string;
+    /** What the gate treated the run as, which differs from `origin` only on a mixed run. */
+    gateOrigin?: Origin;
   }
 
   function queueOutbound(input: QueueInput): { ok: true; entry: Outbound; duplicateOf?: string } | { ok: false; error: string } {
@@ -572,6 +594,7 @@ export default function activate(pi: ExtensionAPI) {
       attempts: 0,
       status: dryRun ? "dry-run" : input.gateStatus || "queued",
       origin: input.origin,
+      gateOrigin: input.gateOrigin,
       reasonClaimed: input.reasonClaimed,
       reasonNote: input.reasonNote,
       corrects: input.corrects,
@@ -641,7 +664,10 @@ export default function activate(pi: ExtensionAPI) {
 
   /** The lifetime this entry's origin gets. */
   function holdLifetime(o: Outbound): number {
-    const origin = (o.origin || "unknown") as Origin;
+    // A mixed run is gated as machine work, so its hold dies on the machine lifetime: sitting on a prose
+    // claim for a day, behind the one human turn in a hundred this session gets, is the behaviour the
+    // per-origin lifetimes were introduced to stop.
+    const origin = ((o.gateOrigin || o.origin) || "unknown") as Origin;
     return HOLD_TTL_MS > 0 ? HOLD_TTL_MS : holdLifetimeMs(origin, HOLD_LIFETIME_OVERRIDES);
   }
 
@@ -759,6 +785,9 @@ export default function activate(pi: ExtensionAPI) {
     // A pane run is the person at the terminal unless a message_start overwrites it. chat_post can still
     // block a post from it: being at a keyboard is not the same as having asked for a Chat notification.
     turn.origin = "pane";
+    // Until a user message arrives we do not know whether anybody is in this run at all - Pi fires agent_start
+    // first, so a wake that *starts* a run lands here and must own its origin.
+    turn.placeholder = true;
     note(turn);
     return turn;
   }
@@ -845,6 +874,14 @@ export default function activate(pi: ExtensionAPI) {
   off.push(
     pi.on("agent_start", async (_event, ctx) => {
       ctxRef = ctx;
+      // Pi fires agent_settled at the end of every run, which clears `active`. If a turn is still held here but
+      // has already ended, the settle event was missed - and a wake that starts a new run must own its origin
+      // rather than landing on a finished person turn and turning that turn mixed. An injection that arrives
+      // *inside* a run does not fire agent_start, which is what keeps the mixed case intact.
+      if (active && (active.endedAt || active.settledAt || active.status === "settled" || active.status === "aborted" || active.status === "error")) {
+        log(`turn ${active.id} (${active.status}) closed by a new agent_start`);
+        active = undefined;
+      }
       if (!active) active = openPaneTurn();
       active.startedAt ||= Date.now();
       active.model = currentModel();
@@ -864,17 +901,34 @@ export default function activate(pi: ExtensionAPI) {
       // absent and we classify from `customType` instead.
       const turnOrigin = typeof message?.turnOrigin === "string" ? message.turnOrigin : typeof message?.details?.turnOrigin === "string" ? message.details.turnOrigin : "";
       if (customType || turnOrigin) {
+        // Some injections are informational: pi-team-room restates the current checkpoint into every run it
+        // attends, and stamps that entry with the origin it *guessed* for the run (`turnOrigin: "pulse"`). It
+        // is not a wake, and letting it re-decide the origin dropped a person's DM answer in silence -
+        // measured 2026-12-01T09:38:41Z, turn c8c833544ce0cf20, 697 characters, dm=true, personAsked=true.
+        if (isOriginNeutral(customType)) {
+          log(`turn ${active?.id ?? "-"} ignored ${customType} for origin (origin stays ${active?.origin ?? "unset"})`);
+          return;
+        }
         const origin = classifyOrigin({ customType, turnOrigin, text: textOf(message) });
         if (!active) active = openPaneTurn();
-        // A run that already carries a person's Chat message is now also serving a machine wake: the final
-        // block can belong to either, and posting the wrong one is what put internal prose in front of a room.
-        if (active.origin === "human" || active.inputs.some((input) => input.source === "chat")) active.mixed = true;
+        // A run that already carries a person's message is now also serving a machine wake: the final block can
+        // belong to either, and posting the wrong one is what put internal prose in front of a room. The origin
+        // stays what *started* the run - a person's message is the stronger claim, and demoting it is what
+        // silenced the DM above. `mixed` is the second signal the bridge reads, not a rewrite.
+        if (!active.placeholder && (isPersonOrigin(active.origin || "unknown") || active.inputs.some((input) => input.source === "chat"))) {
+          active.mixed = true;
+          active.customType = customType;
+          log(`turn ${active.id} mixed=true (origin stays ${active.origin}; a ${origin} injection rode the same run)`);
+          return;
+        }
         active.origin = origin;
         active.customType = customType;
         log(`turn ${active.id} origin=${origin} (customType ${customType || "-"} turnOrigin ${turnOrigin || "-"})`);
         return;
       }
       if (message?.role !== "user") return;
+      // From here the run has a person's message in it, whatever `agent_start` had opened as a placeholder.
+      if (active) active.placeholder = false;
       const raw = textOf(message);
       const refs = [...raw.matchAll(TURN_TOKEN)].map((m) => m[1].toLowerCase());
       const ids = idsOf(raw);
@@ -1381,6 +1435,7 @@ export default function activate(pi: ExtensionAPI) {
         reasonNote: gate.note,
         corrects: gate.corrected,
         gateStatus: gate.gateStatus,
+        gateOrigin: gate.gateOrigin,
         holdReason: gate.holdReason,
       });
       if (!result.ok) {
@@ -1394,6 +1449,7 @@ export default function activate(pi: ExtensionAPI) {
         space: result.entry.space,
         reason: gate.reason,
         origin: gate.origin,
+        gateOrigin: result.entry.gateOrigin,
         duplicateOf: result.duplicateOf,
         holdReason: result.entry.holdReason,
       });
@@ -1481,6 +1537,7 @@ export default function activate(pi: ExtensionAPI) {
     thread?: string;
     gateStatus?: "queued" | "held";
     holdReason?: string;
+    gateOrigin?: Origin;
     figures?: { matched: string[]; unverified: string[]; noFigures: boolean };
     corrected?: string;
     duplicateOf?: string;
@@ -1499,11 +1556,17 @@ export default function activate(pi: ExtensionAPI) {
   function gatePost(input: { space: string; thread?: string; text: string; reason?: string; corrects?: string }): GateResult {
     const turn = active || mostRecentTurn();
     const origin: Origin = turn?.origin || "unknown";
-    const decided = decideReason({ reason: input.reason, origin });
+    // A mixed run carries a wake nobody asked about alongside a person's message, so an *unprompted* post from
+    // it cannot claim the human pass: in a room there is no guarantee the block is for the person. The relay
+    // rule is separate and space-shaped (a DM relays, a room stays quiet), so this is not "a mixed run never
+    // answers anybody". The record keeps the measured origin and says which rule fired.
+    const gate = gateOrigin(origin, turn?.mixed);
+    const decided = decideReason({ reason: input.reason, origin: gate });
     let space = input.space;
     let thread = (input.thread || "").trim() || undefined;
     let corrected: string | undefined;
-    const out: GateResult = { ok: true, reason: decided.reason, origin, space, thread, note: decided.note, gateStatus: "queued" };
+    const out: GateResult = { ok: true, reason: decided.reason, origin, gateOrigin: gate, space, thread, note: decided.note, gateStatus: "queued" };
+    if (turn?.mixed && isPersonOrigin(origin)) out.note = `${decided.note || ""} the run also carried a machine wake, so the post is gated as machine-origin`.trim();
     if (decided.reason === "correction") {
       const verdict = resolveCorrection({ space, thread, corrects: input.corrects, outbox, mode: CORRECTION_MODE });
       if (!verdict.ok) return { ok: false, error: verdict.error, reason: decided.reason, origin, space, thread, note: decided.note };
@@ -1518,7 +1581,7 @@ export default function activate(pi: ExtensionAPI) {
     // second root assertion in front of a phone, which is the whole behaviour this gate exists to remove.
     // `legacy` means the before behaviour, so the refusal has to answer to the same switch as the routing:
     // otherwise the knob documented as "restore the old way" would still be enforcing a new rule.
-    if (CORRECTION_MODE === "thread" && correctionNeedsHandle({ origin, reason: decided.reason, text: input.text, thread, corrects: input.corrects })) {
+    if (CORRECTION_MODE === "thread" && correctionNeedsHandle({ origin: gate, reason: decided.reason, text: input.text, thread, corrects: input.corrects })) {
       turn!.correctionRefusals = (turn?.correctionRefusals || 0) + 1;
       if (turn!.correctionRefusals <= CORRECTION_REFUSAL_CAP) {
         return {
@@ -1539,7 +1602,9 @@ export default function activate(pi: ExtensionAPI) {
       out.figures = { matched: verdict.matched, unverified: verdict.unverified, noFigures: verdict.noFigures };
       if (!verdict.ok) {
         out.gateStatus = "held";
-        out.holdReason = verdict.reason;
+        out.holdReason = turn?.mixed && isPersonOrigin(origin)
+          ? `${verdict.reason} - and the run also carried a machine wake, so a post nobody asked about is gated as machine-origin`
+          : verdict.reason;
       }
     }
     return out;
@@ -1637,6 +1702,7 @@ export default function activate(pi: ExtensionAPI) {
         reasonNote: gate.note,
         corrects: params.corrects,
         gateStatus: gate.gateStatus,
+        gateOrigin: gate.gateOrigin,
         holdReason: gate.holdReason,
       });
       if (!queued.ok) {
@@ -1660,7 +1726,7 @@ export default function activate(pi: ExtensionAPI) {
             {
               type: "text",
               text: [
-                `Held in the outbox, NOT posted to Chat. This turn is ${gate.origin}-origin, and the figure rule for a turn nobody asked about says: ${entry.holdReason}.`,
+                `Held in the outbox, NOT posted to Chat. This turn is ${gate.origin}-origin${gate.gateOrigin && gate.gateOrigin !== gate.origin ? ` (gated as ${gate.gateOrigin}, because the run also carried a machine wake)` : ""}, and the figure rule for a turn nobody asked about says: ${entry.holdReason}.`,
                 gate.figures ? `figures in the post: ${gate.figures.matched.length} corroborated, ${gate.figures.unverified.length} not${gate.figures.noFigures ? " (the post states no number)" : ""}` : "",
                 `It goes out on its own if a human turn arrives, and it is dropped if none does: ${holdClock(entry, Date.now())}. Otherwise either measure it in this turn and repost, or answer here.`,
                 "A human turn releases at most 3 held posts, oldest first, so a hold you want released soon is not guaranteed a slot.",

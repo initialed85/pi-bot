@@ -33,6 +33,13 @@ after(async () => {
 });
 
 describe("chat_post publish gate", () => {
+
+  // Each case starts its own run: Pi settles the previous one, and the gateway's mixed-run rule depends on
+  // that (an injection *inside* a run never fires agent_start, so an un-settled turn is a run still going).
+  beforeEach(async () => {
+    await gw.endRun();
+  });
+
   it("holds a pulse-origin post whose figure this turn did not measure", async () => {
     await pulseTurn();
     const r = await post({ space: "spaces/sp1", text: "581 warm spends fleet-wide over 24h." });

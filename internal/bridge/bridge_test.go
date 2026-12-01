@@ -1080,9 +1080,12 @@ func TestFinish_DoesNotRelayAMachineRunIntoARoom(t *testing.T) {
 	}
 }
 
-// The same suppression in a DM tells the one person who is waiting, because there is no audience to protect
-// and being ignored is the worse failure.
-func TestFinish_MachineRunRidingAPersonsQuestionIsExplainedInADM(t *testing.T) {
+// The DM half of the rule, and it is the opposite of the room half. Measured 2026-12-01T09:38:41Z: turn
+// c8c833544ce0cf20 came back `origin":"pulse","chars":697,"dm":true,"personAsked":true`, and the person on
+// the other end got a bubble telling him to resend his own question. A direct message has one reader; when
+// that reader's message is in the run, the answer ships even if the run also carried machine work, because
+// there is nobody in front of whom it could be an interruption.
+func TestFinish_APersonsQuestionInADirectMessageIsNeverLeftWithSilence(t *testing.T) {
 	b, chat, gw := newTestBridge(t)
 	w := &watch{
 		promptID: "dmq1234567890abcd",
@@ -1093,21 +1096,54 @@ func TestFinish_MachineRunRidingAPersonsQuestionIsExplainedInADM(t *testing.T) {
 		statusID: clientID("status-dmq1234567890abcd"),
 		dm:       true,
 	}
+	answer := "back on 05:59, front right 06:00, front left 06:01"
 	gw.setTurn("dmq1234567890abcd", gateway.Turn{
 		ID:     "dmq1234567890abcd",
 		Status: "settled",
-		Origin: "peer",
-		Text:   "internal closure prose nobody in this DM asked about",
-		Last:   "internal closure prose nobody in this DM asked about",
-		Inputs: []gateway.Input{{ID: "dmq1234567890abcd", Text: "did the deploy land?"}},
+		Origin: "pulse",
+		Text:   answer,
+		Last:   answer,
+		Inputs: []gateway.Input{{ID: "dmq1234567890abcd", Text: "get the back bank into the same shape as the front"}},
 	})
 	b.finish(w, "spaces/m4d90aAAAAE/messages/bubble-2", gw.turns["dmq1234567890abcd"], time.Minute)
 
-	if n := countPostsContaining(chat.allPosts(), "internal closure prose"); n != 0 {
-		t.Errorf("posted the internal block into the DM %d times: %v", n, chat.allPosts())
+	if n := countPostsContaining(chat.allPosts(), "front left 06:01"); n != 1 {
+		t.Errorf("silenced a person's own answer in a DM %d times, want it relayed once: %v", n, chat.allPosts())
 	}
-	if got, _ := chat.patchOf("spaces/m4d90aAAAAE/messages/bubble-2"); !strings.Contains(got, "mid-job for a teammate") {
-		t.Errorf("status bubble = %q, want the owner told why nothing landed", got)
+	if n := countPostsContaining(chat.allPosts(), "mid-job for a teammate"); n != 0 {
+		t.Errorf("told a waiting person a teammate had priority %d times, want 0: %v", n, chat.allPosts())
+	}
+}
+
+// The room half, tightened: a gateway that reports a mixed run now silences the room even when the origin
+// says a person opened it, because one final block cannot answer both the person and the wake.
+func TestFinish_AMixedRunStaysQuietInARoomEvenWhenAPersonOpenedIt(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	w := &watch{
+		promptID: "roomq1234567890a",
+		turnID:   "roomq1234567890a",
+		space:    "spaces/qi7VbgAAAAE",
+		thread:   "spaces/qi7VbgAAAAE/threads/mix1",
+		replyID:  clientID("reply-roomq1234567890a"),
+		statusID: clientID("status-roomq1234567890a"),
+	}
+	internal := "home-ops' re-sync is closed - verified independently"
+	gw.setTurn("roomq1234567890a", gateway.Turn{
+		ID:     "roomq1234567890a",
+		Status: "settled",
+		Origin: "human",
+		Mixed:  true,
+		Text:   internal,
+		Last:   internal,
+		Inputs: []gateway.Input{{ID: "roomq1234567890a", Text: "Where did we land on the Minecraft thing?"}},
+	})
+	b.finish(w, "spaces/qi7VbgAAAAE/messages/bubble-mix", gw.turns["roomq1234567890a"], time.Minute)
+
+	if n := countPostsContaining(chat.allPosts(), "re-sync is closed"); n != 0 {
+		t.Errorf("relayed a mixed run's block into a room %d times: %v", n, chat.allPosts())
+	}
+	if got, _ := chat.patchOf("spaces/qi7VbgAAAAE/messages/bubble-mix"); got != "\U0001f44d" {
+		t.Errorf("status bubble = %q, want the glyph retired quietly", got)
 	}
 }
 

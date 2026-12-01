@@ -140,13 +140,18 @@ An untagged group thread is eligible only if it already contains an @pi-chat men
 Two switches decide whether the bot speaks at all, and both exist because of the same afternoon
 (2026-12-01, `spaces/qi7VbgAAAAE`):
 
-- `PI_CHAT_RELAY_MODE=strict` (default) relays a run's final block only when a person in that space started
-  the run. A run started by a peer wake, an ambient pulse, a schedule or an auto-resume never posts its text
-  anywhere, and a run that mixed machine work with a person's queued message posts only into the DM of the
-  person who asked - in a room the status glyph just retires to `👍` and no message is added. `off` restores
-  the behaviour that put 601 characters of teammate-facing closure prose in front of three people at
-  03:53:58Z. The gateway supplies `origin` and `mixed` on every turn for this; see
-  `gateway/relay-origin.integration.test.ts`.
+- `PI_CHAT_RELAY_MODE=strict` (default) relays a run's final block only into a space whose person the run
+  actually served. Concretely: a run started by a peer wake, an ambient pulse, a schedule or an auto-resume
+  never posts into a room, and a run a person started that a wake then rode (`mixed`) posts into that person's
+  direct message and stays quiet in the room, where one final block cannot answer two audiences. A direct
+  message is the exception on purpose: if your own message is in the run, your answer arrives even when the
+  run also carried machine work, because a DM has one reader and the alternative is silence plus a glyph that
+  blames a teammate - measured the same morning at 09:38:41Z, 697 characters dropped with `dm=true
+  personAsked=true`. `off` restores the behaviour that put 601 characters of teammate-facing closure prose in
+  front of three people at 03:53:58Z. The gateway supplies `origin` and `mixed` on every turn for this; see
+  `gateway/relay-origin.integration.test.ts`. `origin` is anchored on who *started* the run: an informational
+  injection (`pi-team-room-checkpoint`, `turn-stats`) carries a guessed `turnOrigin` and is refused as a
+  re-classification.
 - `PI_CHAT_SILENT_SPACES` mutes whole spaces, per space, which is what Ed asked for afterwards: "reconfigure
   yourself or make a code change such that you stay out of this channel for now". A muted space is decided at
   ingress: no gate call, no context read, no thread marking, no prompt, no status glyph, no answer, and no

@@ -11,7 +11,7 @@
  * Boots its own gateway, on its own port, with `PI_CHAT_HOLD_MS_PULSE=250`.
  */
 import assert from "node:assert/strict";
-import { after, before, describe, it } from "node:test";
+import { after, before, beforeEach, describe, it } from "node:test";
 import { bootGateway, type Gateway } from "./outbox-harness.ts";
 
 const LIFETIME_MS = 250;
@@ -34,6 +34,13 @@ after(async () => {
 });
 
 describe("hold lifetime", () => {
+
+  // Each case starts its own run: Pi settles the previous one, and the gateway's mixed-run rule depends on
+  // that (an injection *inside* a run never fires agent_start, so an un-settled turn is a run still going).
+  beforeEach(async () => {
+    await gw.endRun();
+  });
+
   it("expires a pulse hold whose lifetime has passed rather than flushing it onto the next human turn", async () => {
     await pulseTurn();
     const held = await post({ space: "spaces/sp1", text: "Something nobody asked about, with no measurement." });

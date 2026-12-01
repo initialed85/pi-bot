@@ -19,7 +19,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, describe, it } from "node:test";
+import { after, before, beforeEach, describe, it } from "node:test";
 import { bootGateway, type Gateway } from "./outbox-harness.ts";
 
 const FILE = join(mkdtempSync(join(tmpdir(), "pi-outbox-journal-")), "outbox.jsonl");
@@ -51,6 +51,13 @@ after(async () => {
 });
 
 describe("outbox journal", () => {
+
+  // Each case starts its own run: Pi settles the previous one, and the gateway's mixed-run rule depends on
+  // that (an injection *inside* a run never fires agent_start, so an un-settled turn is a run still going).
+  beforeEach(async () => {
+    await gw!.endRun();
+  });
+
   it("restores a held post across a restart and releases it on the next human turn", async () => {
     await gw!.pulseTurn();
     const held = await gw!.post({ space: "spaces/sp1", text: "A held claim that must not die with the process." });

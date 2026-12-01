@@ -10,6 +10,10 @@
  * Not a test file, so `npm test` does not pick it up; only imported by the integration suites.
  */
 
+import { mkdtempSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
 type Handler = (event: any, ctx: any) => Promise<any> | any;
 
 export interface Gateway {
@@ -29,6 +33,18 @@ export interface Gateway {
   humanTurn(text: string): Promise<void>;
   /** A turn with no message at all - the pane. */
   paneTurn(): Promise<void>;
+  /**
+   * An entry injected into a run that is already going - no agent_start - with `details` that may carry a
+   * guessed `turnOrigin`. pi-team-room's checkpoint restatement looks exactly like this, and it is what
+   * dropped a person's DM answer (bridge log 2026-12-01T09:38:41Z, turn c8c833544ce0cf20, origin=pulse).
+   */
+  customEntry(customType: string, text?: string, details?: Record<string, unknown>): Promise<void>;
+  /**
+   * The previous run ending. Pi fires `agent_settled` between runs and the gateway drops `active` with it, so
+   * a suite that starts several turns in one gateway without this is describing a shape the runtime cannot
+   * produce: a wake landing on a run that never ended.
+   */
+  endRun(): Promise<void>;
   /** A tool call whose result is a real measurement from a running process. */
   measured(toolCallId: string, command: string, output: string): Promise<void>;
   /** Unique text per call, so a case cannot collide with a real post or with another case. */
@@ -45,6 +61,12 @@ export async function bootGateway(opts: { port: number; token: string; name: str
   process.env.PI_CHAT_GATEWAY_PORT = String(opts.port);
   process.env.PI_CHAT_GATEWAY_BIND = "127.0.0.1";
   for (const [k, v] of Object.entries(opts.env || {})) process.env[k] = v;
+  // Never let a suite write the journal the real gateway uses. It is a per-checkout path, the module reads it
+  // once at import, and 387 fake `spaces/sp1` records from earlier suites prove what happens otherwise: the
+  // next boot restores them as if they were posts somebody made.
+  if (!process.env.PI_CHAT_OUTBOX_FILE) {
+    process.env.PI_CHAT_OUTBOX_FILE = join(mkdtempSync(join(tmpdir(), "pi-gateway-test-")), "outbox.jsonl");
+  }
 
   const handlers = new Map<string, Handler>();
   const tools = new Map<string, any>();
@@ -148,6 +170,9 @@ export async function bootGateway(opts: { port: number; token: string; name: str
         await fire("message_start", { message: { role: "user", content: [{ type: "text", text: `[pi-chat:${nextMarker()}] someone@example.com: ${text}` }] } });
         await fire("turn_start", {});
       })(),
+    customEntry: (customType: string, text = "Your current checkpoint:\n- [auto] an old note", details: Record<string, unknown> = {}) =>
+      fire("message_start", { message: { customType, content: text, details } }),
+    endRun: () => fire("agent_settled", {}),
     paneTurn: () =>
       (async () => {
         await fire("agent_start", {});

@@ -14,7 +14,10 @@ import {
   correctionNeedsHandle,
   duplicateOf,
   figuresOf,
+  gateOrigin,
   holdLifetimeMs,
+  isOriginNeutral,
+  isPersonOrigin,
   RELEASE_MAX_PER_TURN,
   looksLikeCorrection,
   reasonFromOrigin,
@@ -27,10 +30,30 @@ describe("classifyOrigin", () => {
   });
   it("prefers pi-team-room v0.3.0's own turnOrigin label", () => {
     assert.equal(classifyOrigin({ customType: "pi-team-room-wake", turnOrigin: "peer" }), "peer");
-    assert.equal(classifyOrigin({ customType: "pi-team-room-checkpoint", turnOrigin: "pulse" }), "pulse");
     // An unknown label is not an origin: the customType fallback still has to work.
     assert.equal(classifyOrigin({ customType: "pi-team-room-pulse", turnOrigin: "whatever" }), "pulse");
     assert.equal(classifyOrigin({ source: "pane", turnOrigin: "peer" }), "peer");
+  });
+  it("refuses to let an informational injection decide an origin", () => {
+    // pi-team-room's checkpoint restatement carries `details.turnOrigin: "pulse"` as a guess about the run.
+    // Believing it re-labelled a person's DM turn as machine work and dropped the answer (bridge log
+    // 2026-12-01T09:38:41Z, turn c8c833544ce0cf20, dm=true, personAsked=true).
+    assert.equal(classifyOrigin({ customType: "pi-team-room-checkpoint", turnOrigin: "pulse" }), "unknown");
+    assert.equal(classifyOrigin({ customType: "turn-stats", turnOrigin: "peer" }), "unknown");
+    assert.ok(isOriginNeutral("pi-team-room-checkpoint"));
+    assert.ok(isOriginNeutral(" turn-stats "), "the label is matched trimmed");
+    // A real wake is still a wake, whatever else is in the vocabulary.
+    assert.ok(!isOriginNeutral("pi-team-room-wake"));
+    assert.ok(!isOriginNeutral("pi-team-room-pulse"));
+    assert.ok(!isOriginNeutral(""));
+  });
+  it("gates a mixed run as machine work without rewriting who opened it", () => {
+    assert.equal(gateOrigin("human", true), "peer", "an unprompted post from a mixed run cannot claim the human pass");
+    assert.equal(gateOrigin("pane", true), "peer");
+    assert.equal(gateOrigin("human", false), "human", "one person's messages in one run is not mixed");
+    assert.equal(gateOrigin("peer", true), "peer", "a machine run is already gated");
+    assert.ok(isPersonOrigin("human") && isPersonOrigin("pane"));
+    assert.ok(!isPersonOrigin("pulse") && !isPersonOrigin("unknown"));
   });
   it("reads Pi's own customType for each machine wake", () => {
     assert.equal(classifyOrigin({ customType: "pi-team-room-pulse", text: "Team pulse (machine-wide shared context):" }), "pulse");

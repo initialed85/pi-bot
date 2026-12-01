@@ -1735,23 +1735,26 @@ func (b *Bridge) finish(w *watch, bubble string, turn gateway.Turn, elapsed time
 	// pulse, a schedule or an auto-resume, posting the block into Chat is the bot butting in; when a person's
 	// message rode the same run, the block is just as likely to be the teammate-facing half. Measured
 	// 2026-12-01T03:53:58Z: a room question from Amy settled with 601 characters of internal closure prose
-	// because the run that picked it up had started for a home-ops wake. Silence costs a person a resend;
-	// a wrong relay costs the whole room a message they never asked for.
+	// because the run that picked it up had started for a home-ops wake.
 	//
-	// "pane" is a person too: a run started at the keyboard can still be the one that swallows a queued Chat
-	// message, and suppressing it would tell somebody waiting in a DM that a teammate had priority when the
-	// truth is their own answer just did not travel. Relay it, and let the bubble-less room case stand.
-	if b.cfg.RelayMode != "off" && turn.Origin != "" && turn.Origin != "human" && turn.Origin != "pane" {
-		askedHere := turn.HasInput(w.promptID) || turn.Mixed
+	// The space decides it, not the origin alone. A direct message has one reader, and when that reader's own
+	// message is in the run there is no audience to protect - silence plus a bubble blaming a teammate is the
+	// worse failure. Measured 2026-12-01T09:38:41Z: turn c8c833544ce0cf20, origin=pulse, 697 characters,
+	// dm=true, personAsked=true. Ed's answer to his own question was dropped by a rule written for rooms,
+	// because a team-room checkpoint injection had re-labelled the run as machine work.
+	//
+	// In a room one block cannot serve two audiences, so a run that carried machine work stays quiet there,
+	// whether the origin says a person opened it or not. "pane" is a person too: a run started at the
+	// keyboard answers to the same rule as a Chat turn.
+	askedHere := turn.HasInput(w.promptID) || turn.Mixed
+	machineRun := turn.Origin != "" && turn.Origin != "human" && turn.Origin != "pane"
+	if b.cfg.RelayMode != "off" && !(askedHere && w.dm) && (machineRun || turn.Mixed) {
 		b.log.Info("final text not relayed",
 			"turn", w.turnID, "origin", turn.Origin, "chars", len(text),
-			"space", w.space, "dm", w.dm, "personAsked", askedHere)
-		if askedHere && w.dm {
-			b.setStatus(w, bubble, "🤫 Pi was mid-job for a teammate when your message joined that run, so nothing was posted. Send it again and it gets its own answer.")
-		} else {
-			// The glyph retires quietly: in a room, an explanation of the silence is still a bot message.
-			b.setStatus(w, bubble, "👍")
-		}
+			"space", w.space, "dm", w.dm, "personAsked", askedHere, "mixed", turn.Mixed)
+		// The glyph retires quietly: an explanation of the silence is still a bot message, and the one case
+		// where a person was waiting now relays above rather than landing here.
+		b.setStatus(w, bubble, "👍")
 		if askedHere {
 			b.recordTurn(w, "suppressed_mixed", w.queued, elapsed)
 		} else {

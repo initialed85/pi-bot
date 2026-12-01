@@ -76,16 +76,30 @@ schedule; 36 posts, every one volunteering a `reason`, and the machine-origin on
 - A **hold lives as long as its claim**: 90 min for peer/pulse/resume, 6 h for a scheduled finding, 24 h for a
   figure a person asked for, and one human turn releases the oldest 3 (`PI_CHAT_HOLD_MS_*`,
   `PI_CHAT_RELEASE_MAX`). A day-long hold is delivered after the decision it was written for, because the only
-  thing that releases a hold is a human turn and this session gets one in a hundred turns.
+  thing that releases a hold is a human turn and this session gets one in a hundred turns. A **mixed** run -
+  a person's turn that a wake then rode - is gated as machine work and held on the machine clock, so a day is
+  never spent waiting behind it; the record keeps both, `origin` (measured) and `gateOrigin` (what the gate
+  used), so the audit trail does not lose who opened the run.
 - An **identical body within 5 minutes** collapses into the earlier post, including a retry aimed at a
   different space. Rewording is not dedupe and is not meant to be. The window is journaled too, so it does not
   reopen when the gateway reloads.
-- **Your final block does not reach Chat from a machine-origin turn at all** (`PI_CHAT_RELAY_MODE=strict`, the
+- **Your final block does not reach Chat from a machine-origin turn** (`PI_CHAT_RELAY_MODE=strict`, the
   default in the bridge): the text of a run started by a peer wake, an ambient pulse, a schedule or an
-  auto-resume is never posted, and a run that mixed machine work with a person's message is never posted into
-  a room. If something needs saying from such a turn, say it with `chat_post` and take the hold. The cause was
-  measured at 2026-12-01T03:53:58Z: Amy's room question (`cd71411570e1e483`) settled with 601 characters of
-  teammate-facing closure prose, because Pi merged her queued message into the run a home-ops wake had started.
+  auto-resume is never posted into a room, and neither is a run that mixed machine work with a person's
+  message. The one exception is the direct message of the person whose own message is in that run: a DM has
+  one reader, there is no audience to protect, and silence plus a glyph blaming a teammate is the worse
+  failure. If something needs saying from a machine turn, say it with `chat_post` and take the hold. The
+  room cause was measured at 2026-12-01T03:53:58Z: Amy's room question (`cd71411570e1e483`) settled with 601
+  characters of teammate-facing closure prose, because Pi merged her queued message into the run a home-ops
+  wake had started.
+- **An origin is anchored on who started the run.** `classifyOrigin` reads Pi's `customType` and pi-team-room's
+  `turnOrigin`, and both are honoured for a real wake (`pi-team-room-wake`, `pi-team-room-pulse`,
+  `schedule-run`, `auto-resume-prompt`). What is refused now is an *informational* injection -
+  `pi-team-room-checkpoint` and `turn-stats` arrive inside a run that is already going and carry a guessed
+  `turnOrigin`. Measured 2026-12-01T09:38:41Z (turn `c8c833544ce0cf20`, `origin=pulse`, `dm=true`,
+  `personAsked=true`, 697 characters): a person's own DM answer was dropped because a checkpoint restatement
+  re-labelled their turn as machine work. A wake that lands on a person's run marks it `mixed` and leaves
+  `origin` alone; only an injection with no person in the run re-labels it.
 - **A restart costs a delay, not a post.** The outbox is replayed from `.local/outbox.jsonl`
   (`PI_CHAT_OUTBOX_FILE`) at activation, so a hold keeps its clock and its origin across a reload. One thing is
   deliberately not replayed: a post the bridge had claimed but never acked comes back **failed**, never

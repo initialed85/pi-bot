@@ -48,6 +48,36 @@ const MACHINE_ORIGIN: Record<string, Origin> = {
 };
 
 /**
+ * Injections that are informational rather than a wake: they arrive inside a run that is already going and
+ * say nothing about who started it. They must not be allowed to re-decide a turn's origin.
+ *
+ * Measured 2026-12-01T09:38:41Z (bridge log, turn c8c833544ce0cf20, `origin":"pulse","chars":697,
+ * "dm":true,"personAsked":true`): pi-team-room restates the current checkpoint into every run it attends,
+ * and stamps that entry `details.turnOrigin: "pulse"` - a guess about the run, not a wake. Any human Chat
+ * turn that took a checkpoint was re-classified as machine work and its answer was dropped in silence.
+ */
+const ORIGIN_NEUTRAL = new Set<string>(["pi-team-room-checkpoint", "turn-stats"]);
+
+export function isOriginNeutral(customType: string): boolean {
+  return ORIGIN_NEUTRAL.has((customType || "").trim());
+}
+
+/** Runs that exist because a human said something - in Chat, or at a keyboard. */
+export function isPersonOrigin(origin: Origin): boolean {
+  return origin === "human" || origin === "pane";
+}
+
+/**
+ * What the *publish gate* treats a run as, for the rules that ask "could a person be waiting for this?".
+ * A mixed run carries a wake nobody asked about alongside a person's message, so an unprompted post from it
+ * cannot claim the human pass. The relay decision is separate and space-shaped (a DM relays, a room does
+ * not - see `internal/bridge/bridge.go`), so this must not be read as "a mixed run is never answerable".
+ */
+export function gateOrigin(origin: Origin, mixed?: boolean): Origin {
+  return mixed && isPersonOrigin(origin) ? "peer" : origin;
+}
+
+/**
  * classifyOrigin says who is talking, from the turn itself.
  *
  * `source: "chat"` means the bridge forwarded a message carrying a `[pi-chat:<id>]` turn token, which only
@@ -59,6 +89,8 @@ const MACHINE_ORIGIN: Record<string, Origin> = {
  */
 export function classifyOrigin(input: { source?: string; customType?: string; turnOrigin?: string; text?: string }): Origin {
   if (input.source === "chat") return "human";
+  // An informational injection carries its own guess at the run's origin; it is not evidence about the run.
+  if (isOriginNeutral(input.customType || "")) return "unknown";
   // pi-team-room v0.3.0 labels the run it woke you for, and says so in the injected entry (`turnOrigin`).
   // Prefer the label over our own reading of `customType`; fall back to it, because a pod on 0.2.0 sends
   // neither and the two versions are expected to coexist while the fleet rolls.

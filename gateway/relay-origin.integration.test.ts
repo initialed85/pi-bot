@@ -2,21 +2,21 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { bootGateway, type Gateway } from "./outbox-harness.ts";
 
-/**
- * The signals the bridge needs to decide whether a run's final block may be posted into a space.
- *
- * What this is about (pi-bot bridge, 2026-12-01T03:53:58Z): a room question from Amy settled with 601
- * characters of internal closure prose, because the run that picked her queued message up had started for a
- * home-ops wake. The bridge cannot read intent, so the gateway has to state two things it CAN measure: who
- * started the run, and whether that run also carried a person's message.
- */
 let gw: Gateway | undefined;
 
 test("a Chat prompt is a human turn from the moment the bridge posts it", async () => {
-  gw = await bootGateway({ port: 8293, token: "relay-origin-test", name: "relay-origin" });
+  gw = await bootGateway({
+    port: 8293,
+    token: "relay-origin-test",
+    name: "relay-origin",
+  });
   const r = await gw!.api("/v1/prompt", {
     method: "POST",
-    json: { id: "abcd1234ef567890", text: "Where did we land on the Minecraft thing?", space: "spaces/qi7VbgAAAAE" },
+    json: {
+      id: "abcd1234ef567890",
+      text: "Where did we land on the Minecraft thing?",
+      space: "spaces/qi7VbgAAAAE",
+    },
   });
   assert.equal(r.status, 202);
   const turn = (await gw!.api("/v1/turns/abcd1234ef567890")).json;
@@ -27,13 +27,60 @@ test("a Chat prompt is a human turn from the moment the bridge posts it", async 
   assert.notEqual(turn.mixed, true, "one prompt from one person is not a mixed run");
 });
 
-test("a wake that lands on a human turn is marked mixed, and stays auditable", async () => {
+test("a checkpoint restatement does not re-decide who opened the run", async () => {
+  // The exact shape from the transcript: no agent_start, a guessed turnOrigin in details, and the text is a
+  // note about the run rather than a wake. Treating it as an origin was the whole of the DM silence.
+  await gw!.customEntry("pi-team-room-checkpoint", "Your current checkpoint:\n- [auto] [pi-chat:cf8ef81d95254148] an old note", {
+    broadcasts: false,
+    pulseChanged: false,
+    attached: false,
+    restatesCheckpoint: true,
+    turnOrigin: "pulse",
+    noReplyOk: true,
+  });
+  const turn = (await gw!.api("/v1/turns/abcd1234ef567890")).json;
+  assert.equal(turn.origin, "human", `a checkpoint injection must not make a person's turn machine work: ${JSON.stringify(turn)}`);
+  assert.notEqual(turn.mixed, true, "an informational injection is not a second audience for the final block");
+  // The post gate reads the same field, so this is where a mixed-run hold would have been wrong.
+  // The HTTP surface answers at once; the tool waits a few seconds for a bridge ack this suite has no.
+  const posted = await gw!.api("/v1/outbound", {
+    method: "POST",
+    json: {
+      space: "spaces/qi7VbgAAAAE",
+      text: "the back bank leads by one minute",
+      reason: "human",
+    },
+  });
+  assert.equal(posted.json?.status, "queued", `a clean human run posts: ${JSON.stringify(posted.json)}`);
+  assert.equal(posted.json?.origin, "human");
+  assert.notEqual(posted.json?.gateOrigin, "peer", "a clean run is gated as itself");
+  await gw!.drain();
+});
+
+test("a wake that lands on a human turn is marked mixed, and the person keeps their origin", async () => {
   await gw!.peerTurn("home-ops: the pin is wrong");
   const turn = (await gw!.api("/v1/turns/abcd1234ef567890")).json;
   assert.equal(turn.mixed, true, "one final block cannot answer both the person and the teammate");
-  // Last write wins, because `chat_post` measures the reason a post may claim against the same field: a
-  // mixed run is not a turn a person asked about.
-  assert.equal(turn.origin, "peer", `origin should say what the run was really serving: ${JSON.stringify(turn)}`);
+  // The run exists because a person asked. Demoting it to the wake's label is what silenced the DM above,
+  // and the room no longer needs that demotion to stay quiet: `mixed` carries the decision.
+  assert.equal(turn.origin, "human", `origin should say who opened the run: ${JSON.stringify(turn)}`);
+  // An unprompted post from a mixed run still cannot claim the human pass - in a room there is no guarantee
+  // the block is for the person.
+  const posted = await gw!.post({
+    space: "spaces/qi7VbgAAAAE",
+    text: "prose with no measurement in it",
+    reason: "human",
+  });
+  assert.equal(posted.details.status, "held", `a mixed run's unprompted post is gated: ${posted.text}`);
+  assert.equal(posted.details.origin, "human", "the record keeps the measured origin rather than the gate's stand-in");
+  assert.match(posted.text, /gated as peer|machine wake/i, `and says which rule fired: ${posted.text}`);
+  // A held post is not claimable, so this reads the listing an operator would read. The hold must die on the
+  // machine clock (90 min), not wait a day behind the one human turn in a hundred this session gets.
+  const listing = await gw!.runCommand("chat-outbox");
+  assert.match(listing, /held /, `the held post is listed: ${listing}`);
+  assert.match(listing, /of 1h30/, `a mixed run's hold uses the machine lifetime: ${listing}`);
+  assert.match(listing, /machine wake/i, `and the record says why: ${listing}`);
+  await gw!.drain();
 });
 
 test("a run nobody in Chat asked about says so on its own", async () => {
