@@ -1,11 +1,12 @@
 /bin/
-/spike/bin/
-*.key.json
-___secret/
-/.pi/
-spike/events.jsonl
-/tmp/
-/node_modules/
 # bridge evidence belongs on the journal volume, never in the repo
 gate-decisions.jsonl
 gate-decisions.jsonl.1
+*.key.json
+/.local/
+/node_modules/
+/.pi/
+___secret/
+/spike/bin/
+spike/events.jsonl
+/tmp/

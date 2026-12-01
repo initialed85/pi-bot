@@ -31,11 +31,19 @@
 //   GET  /v1/outbox        bridge-only: claim everything queued (a claim lapses after 30s)
 //   POST /v1/outbox/:id/ack {ok, messageName?, error?, permanent?}
 //
+// The outbox is journaled to $PI_CHAT_OUTBOX_FILE (default <cwd>/.local/outbox.jsonl) and replayed at
+// activation, so a hold, a dedupe window and a `corrects:` handle survive `pi update --extensions`, a roll, or
+// a pod restart. What is deliberately NOT replayed: a post the bridge had claimed but never acked comes back
+// failed rather than queued, because that state is indistinguishable from a delivery whose ack died, and a
+// second notification is worse than a lost retry. /v1/state reports {journal:{file,writable,records,restored}}.
+//
 // The bridge polls /v1/turns/:id rather than holding an SSE stream. Polling survives a bridge
 // restart (the turn is still there), needs no reconnect/resync logic, and Chat's own rate limits
 // make sub-second progress updates pointless anyway.
 
 import { randomUUID, timingSafeEqual } from "node:crypto";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -56,9 +64,21 @@ import {
 } from "./publish-policy.ts";
 
 const VERSION = "0.1.0";
-const TOKEN = process.env.PI_CHAT_GATEWAY_TOKEN || "";
-const PORT = Number(process.env.PI_CHAT_GATEWAY_PORT) || 8090;
-const BIND = process.env.PI_CHAT_GATEWAY_BIND || "127.0.0.1";
+/**
+ * Endpoint configuration, re-read at every activation rather than frozen at module evaluation. Pi evaluates an
+ * extension module once per process and calls `activate` again on a reload, so a `const` here would keep the
+ * first session's port forever - which is exactly how a second gateway bound 18111 while its test asked 18112,
+ * and answered ECONNREFUSED instead of failing visibly. In production the environment does not change between
+ * activations, so this reads the same values twice.
+ */
+let TOKEN = process.env.PI_CHAT_GATEWAY_TOKEN || "";
+let PORT = Number(process.env.PI_CHAT_GATEWAY_PORT) || 8090;
+let BIND = process.env.PI_CHAT_GATEWAY_BIND || "127.0.0.1";
+function refreshEndpoint(): void {
+  TOKEN = process.env.PI_CHAT_GATEWAY_TOKEN || "";
+  PORT = Number(process.env.PI_CHAT_GATEWAY_PORT) || 8090;
+  BIND = process.env.PI_CHAT_GATEWAY_BIND || "127.0.0.1";
+}
 const FORCE_OFF = process.env.PI_CHAT_GATEWAY === "0";
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // base64 images inlined in the prompt
 const MAX_IMAGES = 8;
@@ -161,6 +181,91 @@ const SPACE_NAME = /^spaces\/[A-Za-z0-9_-]{3,64}(\/threads\/[A-Za-z0-9_-]{3,64})
 
 /** Outbound (agent-initiated) posts: how many the gateway will hold, how long a bridge claim stands,
  *  and how many times one post is retried before it is called a failure. */
+/**
+ * Where the outbox keeps itself across a restart, and how big it is allowed to get before it rewrites itself
+ * from the live array. Append-only one-record-per-state-change, so replay is "last record for an id wins".
+ *
+ * It matters because the publish gate's memory lives in that array: a `held` post with a 6 h lifetime, the
+ * 5-minute dedupe window, and the handle `corrects:` resolves against. Without a journal, a gateway reload -
+ * which is what `pi update --extensions` and every roll does - silently drops the holds a person was going to
+ * be told about, and leaves an agent holding a `corrects:` id that no longer means anything. Measured the
+ * morning this was written: two corrections were refused for want of a handle that had died with the pod.
+ */
+const OUTBOX_FILE = process.env.PI_CHAT_OUTBOX_FILE || join(process.cwd(), ".local", "outbox.jsonl");
+const OUTBOX_JOURNAL_MAX_BYTES = Number(process.env.PI_CHAT_OUTBOX_JOURNAL_MAX_BYTES ?? 4 << 20);
+/** Records older than this are dropped on rewrite; a correction handle nobody has quoted in a week is history. */
+const OUTBOX_JOURNAL_MAX_AGE_MS = Number(process.env.PI_CHAT_OUTBOX_JOURNAL_MAX_AGE_MS ?? 7 * 86_400_000);
+
+let journalDirReady = false;
+const journalState = { file: OUTBOX_FILE, ok: false, records: 0, restored: 0, error: "" as string };
+
+/** journalAppend writes the entries whose state just changed. A journal failure never blocks a post. */
+function journalAppend(entries: Outbound[]): string {
+  if (!entries.length) return "";
+  try {
+    if (!journalDirReady) {
+      mkdirSync(dirname(OUTBOX_FILE), { recursive: true });
+      journalDirReady = true;
+    }
+    const now = Date.now();
+    appendFileSync(OUTBOX_FILE, entries.map((o) => JSON.stringify({ recordedAt: now, entry: o }) + "\n").join(""));
+    journalState.ok = true;
+    journalState.error = "";
+    return "";
+  } catch (e: any) {
+    journalState.ok = false;
+    journalState.error = String(e?.message || e);
+    return journalState.error;
+  }
+}
+
+/** journalLoad replays the file into the newest state of each id. A torn tail line is skipped, not fatal. */
+function journalLoad(): Outbound[] {
+  if (!existsSync(OUTBOX_FILE)) return [];
+  const raw = readFileSync(OUTBOX_FILE, "utf8");
+  const byId = new Map<string, Outbound>();
+  let records = 0;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let parsed: any;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    const e = parsed?.entry;
+    if (!e || typeof e.id !== "string" || typeof e.text !== "string" || typeof e.at !== "number") continue;
+    records += 1;
+    byId.set(e.id, e as Outbound);
+  }
+  journalState.records = records;
+  return [...byId.values()].sort((a, b) => a.at - b.at);
+}
+
+/**
+ * Rewrite the journal from the live array once it outgrows its budget. Called after an append, so the file is
+ * bounded by the outbox cap rather than by how long the pod has been up.
+ */
+function journalCompact(outbox: Outbound[]): void {
+  let size = 0;
+  try {
+    size = statSync(OUTBOX_FILE).size;
+  } catch {
+    return;
+  }
+  if (size < OUTBOX_JOURNAL_MAX_BYTES) return;
+  const now = Date.now();
+  const keep = outbox.filter((o) => now - o.at <= OUTBOX_JOURNAL_MAX_AGE_MS);
+  try {
+    writeFileSync(OUTBOX_FILE, keep.map((o) => JSON.stringify({ recordedAt: now, entry: o }) + "\n").join(""));
+    journalState.records = keep.length;
+    journalState.error = "";
+  } catch (e: any) {
+    journalState.error = String(e?.message || e);
+  }
+}
+
 const OUTBOUND_CAP = 50;
 const OUTBOUND_CLAIM_MS = 30_000;
 const OUTBOUND_ATTEMPTS = 5;
@@ -245,6 +350,8 @@ interface Outbound {
   decidedAt?: number;
   /** How many identical sends this entry swallowed inside the dedupe window. */
   suppressedDuplicates?: number;
+  /** Set on an entry that came back from the journal rather than being queued in this process. */
+  restoredAt?: number;
 }
 
 /** Per-message reminder of the bridge's forwarding rule, appended after the user's text. */
@@ -255,6 +362,7 @@ function makeTurn(id: string, input: TurnInput): Turn {
 }
 
 export default function activate(pi: ExtensionAPI) {
+  refreshEndpoint();
   if (FORCE_OFF || !TOKEN) return;
 
   const turns = new Map<string, Turn>();
@@ -370,6 +478,31 @@ export default function activate(pi: ExtensionAPI) {
 
   const outbox: Outbound[] = [];
   /**
+   * Restore the journal before anything can post. The dedupe window, each hold's clock and the handles
+   * `corrects:` resolves against all read this array, so an empty one after a reload is what turns a restart
+   * into amnesia: the hold is gone, the duplicate check forgets, and the agent is told to name an id that no
+   * longer exists. It is a function called after `log` exists rather than inline, because it talks, and
+   * `VERBOSE` is not initialised until a few lines below where this is defined.
+   *
+   * One thing is deliberately not carried across: a post the bridge had claimed but never acked. That state is
+   * indistinguishable from "sent, and the ack died with the process", and a second notification on someone's
+   * phone is worse than a retry that never happened. So it comes back `failed`, saying why.
+   */
+  function restoreOutbox(): void {
+    for (const o of journalLoad().slice(-OUTBOUND_CAP)) {
+      o.restoredAt = Date.now();
+      if (o.status === "queued" && (o.attempts || 0) > 0) {
+        o.status = "failed";
+        o.error = "not re-sent after a gateway restart: the bridge had claimed it without acking, which cannot be told apart from a delivery whose ack died with the process";
+      }
+      outbox.push(o);
+      if (o.status === "held") log(`${o.id} held post restored from the journal: ${holdClock(o, Date.now())}`);
+    }
+    journalState.restored = outbox.filter((o) => o.restoredAt).length;
+    if (journalState.restored) log(`outbox journal: ${journalState.records} record(s) at ${OUTBOX_FILE}, ${journalState.restored} post(s) restored`);
+    if (journalState.error) log(`outbox journal unreadable (${journalState.error}); posting continues without durability`);
+  }
+  /**
    * The gate's own trail. Off by default because the outbox record is the durable one - every post carries
    * its resolved reason, its measured origin and the rule that held it - and this exists for the pod where
    * somebody is trying to find out why a post did not arrive. PI_CHAT_GATEWAY_LOG=1 turns it on.
@@ -378,6 +511,8 @@ export default function activate(pi: ExtensionAPI) {
   function log(message: string): void {
     if (VERBOSE) process.stderr.write(`pi-chat-gateway ${new Date().toISOString()} ${message}\n`);
   }
+
+  restoreOutbox();
 
   /**
    * Numbers each turn actually measured, kept off the Turn record so GET /v1/turns stays small. This is what
@@ -440,11 +575,15 @@ export default function activate(pi: ExtensionAPI) {
     if (dupe) {
       dupe.suppressedDuplicates = (dupe.suppressedDuplicates || 0) + 1;
       dupe.decidedAt = now;
+      journalAppend([dupe]);
+      journalCompact(outbox);
       log(`${dupe.id} duplicate suppressed (#${dupe.suppressedDuplicates}): ${text.replace(/\s+/g, " ").slice(0, 60)}`);
       return { ok: true, entry: dupe, duplicateOf: dupe.id };
     }
     outbox.push(entry);
     while (outbox.length > OUTBOUND_CAP) outbox.shift();
+    journalAppend([entry]);
+    journalCompact(outbox);
     if (entry.status === "held") log(`${entry.id} held (${entry.holdReason || "publish gate"}) ${entry.space} "${entry.text.replace(/\s+/g, " ").slice(0, 60)}"`);
     else log(`${entry.id} queued outbound ${entry.space}${entry.thread ? " in-thread" : ""} "${entry.text.replace(/\s+/g, " ").slice(0, 60)}"${entry.reason ? ` [${entry.reason}]` : ""}`);
     return { ok: true, entry };
@@ -452,14 +591,17 @@ export default function activate(pi: ExtensionAPI) {
 
   /** A held post whose window has passed is dropped, with the reason left on the record. */
   function expireHeld(now: number): void {
+    const changed: Outbound[] = [];
     for (const o of outbox) {
       if (!expired(o, now)) continue;
       o.status = "expired";
       // "held 21h without a human-origin turn" tells a reader nothing about why it stopped mattering; the
       // lifetime is per origin, so name both numbers.
       o.error = `no human-origin turn to release it within ${fmtDur(holdLifetime(o))}, the ${o.origin || "unknown"}-origin hold lifetime; it waited ${fmtDur(now - o.at)}`;
+      changed.push(o);
       log(`${o.id} held post expired: ${o.text.replace(/\s+/g, " ").slice(0, 60)}`);
     }
+    journalAppend(changed);
   }
 
   /**
@@ -481,6 +623,7 @@ export default function activate(pi: ExtensionAPI) {
       o.holdReason = undefined;
       log(`${o.id} released (${where}): ${o.text.replace(/\s+/g, " ").slice(0, 60)}`);
     }
+    journalAppend(due);
     if (waiting.length > due.length) {
       log(`${waiting.length - due.length} held post(s) left waiting: this turn releases ${RELEASE_MAX}`);
     }
@@ -517,6 +660,8 @@ export default function activate(pi: ExtensionAPI) {
       o.claimedAt = now;
       o.attempts += 1;
     }
+    journalAppend(due);
+    journalCompact(outbox);
     return due;
   }
 
@@ -539,6 +684,8 @@ export default function activate(pi: ExtensionAPI) {
       entry.claimedAt = undefined;
       entry.error = error;
     }
+    journalAppend([entry]);
+    journalCompact(outbox);
     return entry;
   }
 
@@ -1025,6 +1172,10 @@ export default function activate(pi: ExtensionAPI) {
         turns: order.length,
         outbox: outbox.filter((o) => o.status === "queued").length,
         held: outbox.filter((o) => o.status === "held").length,
+        // Whether the outbox will still be here after a reload, and how much of it came back. A gateway that
+        // cannot write its journal keeps working and quietly loses its holds, which is exactly the state
+        // somebody needs to notice without reading this file.
+        journal: { file: journalState.file, writable: journalState.ok || journalState.records === 0, records: journalState.records, restored: journalState.restored, error: journalState.error || undefined },
         commands: pi.getCommands().length,
         contextUsage: ctx?.getContextUsage ? safe(() => ctx.getContextUsage()) : undefined,
       });
@@ -1525,7 +1676,7 @@ export default function activate(pi: ExtensionAPI) {
 
   // The person in the pane gets to see what the agent has been saying on their behalf.
   pi.registerCommand("chat-outbox", {
-    description: "Show agent-initiated Chat posts queued or sent since this session started",
+    description: "Show agent-initiated Chat posts queued or sent since this session started, including ones restored from the outbox journal",
     handler: async (_args, ctx) => {
       ctxRef = ctx;
       if (!outbox.length) {
@@ -1534,6 +1685,7 @@ export default function activate(pi: ExtensionAPI) {
       }
       const lines = outbox.slice(-10).map((o) => {
         const flags = [
+          o.restoredAt ? "from journal" : "",
           o.reason ? `${o.reason}/${o.origin || "?"}` : "",
           // An expired hold has nothing left to explain about the clock; its error already carries the lifetime.
           o.status === "expired" ? o.error || "" : o.holdReason ? `held: ${o.holdReason} - ${holdClock(o, Date.now())}` : "",

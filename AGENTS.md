@@ -70,14 +70,23 @@ schedule; 36 posts, every one volunteering a `reason`, and the machine-origin on
   target, so the requirement is enforced: correction wording from a machine turn with nothing named is
   **refused**, twice per run and then allowed with a note. Every successful `chat_post` reports the handles
   `corrects:` takes (`... Chat message: spaces/X/messages/Y (id Z)`), which is what makes a correction
-  survivable: the outbox is session memory, so after a restart a message name or thread still resolves and an
-  outbox id does not.
+  survivable. The outbox is journaled to `.local/outbox.jsonl`, so an outbox id, a message name and a thread
+  all still resolve after `pi update --extensions` or a pod restart - until the entry falls out of the last 50
+  or past the 7-day prune, after which only the Chat message name or the thread keep working.
 - A **hold lives as long as its claim**: 90 min for peer/pulse/resume, 6 h for a scheduled finding, 24 h for a
   figure a person asked for, and one human turn releases the oldest 3 (`PI_CHAT_HOLD_MS_*`,
   `PI_CHAT_RELEASE_MAX`). A day-long hold is delivered after the decision it was written for, because the only
   thing that releases a hold is a human turn and this session gets one in a hundred turns.
 - An **identical body within 5 minutes** collapses into the earlier post, including a retry aimed at a
-  different space. Rewording is not dedupe and is not meant to be.
+  different space. Rewording is not dedupe and is not meant to be. The window is journaled too, so it does not
+  reopen when the gateway reloads.
+- **A restart costs a delay, not a post.** The outbox is replayed from `.local/outbox.jsonl`
+  (`PI_CHAT_OUTBOX_FILE`) at activation, so a hold keeps its clock and its origin across a reload. One thing is
+  deliberately not replayed: a post the bridge had claimed but never acked comes back **failed**, never
+  re-sent - that state cannot be told apart from a delivery whose ack died with the process, and a second
+  notification on a phone is worse than a retry that never happened. `/v1/state` reports
+  `journal: {file, writable, records, restored}`, because a gateway that cannot write its journal keeps
+  working and quietly loses its holds.
 
 `node --experimental-strip-types eval/publish-policy/replay.mjs --since=2026-11-29T20:53:00Z --until=2026-11-30T12:51:00Z`
 replays the pinned baseline window - 10 of 36 posts reach the phone (6 at once, 4 released later), 4 expire as
