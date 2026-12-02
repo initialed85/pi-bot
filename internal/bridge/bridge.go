@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"log/slog"
 	"mime"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -2024,12 +2025,25 @@ func (b *Bridge) ingestAttachments(ctx context.Context, ev *chatmsg.Event) ([]ga
 		}
 		ctype = normalizeImageType(firstNonEmptyStr(att.ContentType, ctype))
 		if ctype == "" {
+			// The event and the media endpoint can both be silent about the type. A PNG is recognisable
+			// on its own bytes, so forward it on the sniff rather than drop it over missing metadata.
+			ctype = sniffImageType(data)
+		}
+		if ctype == "" {
 			skipped = append(skipped, fmt.Sprintf("(attachment %s is %s, not an image - not forwarded)", firstNonEmptyStr(att.ContentName, att.Name), firstNonEmptyStr(att.ContentType, "unknown type")))
 			continue
 		}
 		images = append(images, gateway.Image{Data: base64.StdEncoding.EncodeToString(data), MimeType: ctype})
 	}
 	return images, strings.Join(skipped, "\n")
+}
+
+// sniffImageType detects an image's format from its own bytes. Used only when neither the event nor
+// the media endpoint will name one: an attachment that arrives carrying no type would otherwise be
+// dropped whatever it actually is. SVG is deliberately not recovered here - its bytes sniff as text,
+// not as an image, and Pi cannot read SVG either.
+func sniffImageType(data []byte) string {
+	return normalizeImageType(http.DetectContentType(data))
 }
 
 // normalizeImageType returns a mimeType Pi can accept, or "" when the attachment is not an image.

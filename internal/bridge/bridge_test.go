@@ -35,6 +35,7 @@ type fakeChat struct {
 	patches      map[string]string
 	deletes      []string
 	downloads    map[string][]byte
+	downloadType *string
 	ownedThreads map[string]bool
 	failPost     error
 	nextName     int
@@ -147,6 +148,9 @@ func (f *fakeChat) DownloadMedia(_ context.Context, ref string, _ int64) ([]byte
 	data, ok := f.downloads[ref]
 	if !ok {
 		return nil, "", fmt.Errorf("no such attachment %q", ref)
+	}
+	if f.downloadType != nil {
+		return data, *f.downloadType, nil
 	}
 	return data, "image/png", nil
 }
@@ -671,6 +675,57 @@ func TestHandle_ImageAttachmentIsForwarded(t *testing.T) {
 	gw.settle(prompt.ID, "a picture of a thing")
 	b.Wait()
 }
+
+func TestSniffImageType(t *testing.T) {
+	png, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+	if got := sniffImageType(png); got != "image/png" {
+		t.Errorf("sniffImageType(png) = %q, want image/png", got)
+	}
+	if got := sniffImageType([]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)); got != "" {
+		t.Errorf("sniffImageType(svg) = %q, want refused", got)
+	}
+	if got := sniffImageType([]byte("plain text")); got != "" {
+		t.Errorf("sniffImageType(text) = %q, want refused", got)
+	}
+}
+
+// An attachment whose event and download header both omit the content type is forwarded on its own
+// bytes: the bytes are the one thing the attachment cannot lose, and a PNG carries its magic for
+// exactly this case.
+func TestHandle_ImageWithMissingContentTypeStillForwarded(t *testing.T) {
+	b, chat, gw := newTestBridge(t)
+	raw := fixtureBytes(t, "image_message.json")
+	raw = bytes.Replace(raw, []byte(`"contentType":"image/png"`), []byte(`"contentType":""`), 1)
+	ev, err := chatmsg.Parse(raw)
+	if err != nil {
+		t.Fatalf("parse fixture: %v", err)
+	}
+	if len(ev.Attachments) == 0 {
+		t.Fatal("fixture has no attachments")
+	}
+	png, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")
+	chat.mu.Lock()
+	chat.downloads[ev.Attachments[0].ResourceRef] = png
+	chat.downloadType = pointer("")
+	chat.mu.Unlock()
+	if err := b.Handle(context.Background(), "id-sniff", raw); err != nil {
+		t.Fatalf("handle: %v", err)
+	}
+	prompt := gw.lastPrompt()
+	if len(prompt.Images) != 1 {
+		t.Fatalf("images = %d, want 1 (%s)", len(prompt.Images), prompt.Text)
+	}
+	if prompt.Images[0].MimeType != "image/png" {
+		t.Errorf("mimeType = %q, want image/png", prompt.Images[0].MimeType)
+	}
+	if got, _ := base64.StdEncoding.DecodeString(prompt.Images[0].Data); len(got) != len(png) {
+		t.Errorf("image bytes = %d, want %d", len(got), len(png))
+	}
+	gw.settle(prompt.ID, "ok")
+	b.Wait()
+}
+
+func pointer(v string) *string { return &v }
 
 // An attachment we cannot download must not swallow the message: the text still reaches Pi with a
 // note, because "here is a photo" with no complaint is worse than "here is a photo (unreadable)".
