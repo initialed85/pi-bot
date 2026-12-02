@@ -58,6 +58,13 @@ Images work: attach them and the bridge downloads them via
 `chat.spaces.messages.attachments.get` + `v1/media/{base64 resourceName}?alt=media`, then hands them to
 Pi as attachments.
 
+Posting images back is not a native app capability: the Chat API's `media.upload` is user-auth only,
+so the app credential cannot send attachments. The impersonated path in `internal/chatapi/upload.go`
+(domain-wide delegation as a user) is the only route, and it needs a GCP console grant - the service
+account configured to impersonate the target user - that is not a code change. Until that grant
+exists, an upload fails with 403. `NewImpersonated` builds that client, `UploadAttachment` uploads
+bytes, and `PostWithAttachment` posts text with the returned reference.
+
 ## Running the bridge
 
 ```bash
