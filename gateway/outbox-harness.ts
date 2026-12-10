@@ -2,10 +2,10 @@
  * outbox-harness.ts - boots the chat gateway extension against a stub Pi, with no bridge and no Chat.
  *
  * The outbox is the only seam an integration test needs: `GET /v1/outbox` is what the bridge would have
- * claimed, so "claimed" here means "would have reached Ed's phone" and "held" means "did not". Two suites use
- * this (the publish gate and the hold lifetime), and they differ only in port and environment - which is the
- * reason it is shared rather than copied: the second copy of a 70-line harness is where a fix to one suite
- * stops reaching the other.
+ * claimed, so "claimed" here means "would have reached Ed's phone". Three suites use
+ * this (the publish gate, the autonomous outbox and the journal), and they differ only in port and
+ * environment - which is the reason it is shared rather than copied: the second copy of a 70-line harness is
+ * where a fix to one suite stops reaching the other.
  *
  * Not a test file, so `npm test` does not pick it up; only imported by the integration suites.
  */
@@ -23,7 +23,7 @@ export interface Gateway {
   post(args: any): Promise<{ text: string; details: any }>;
   /** What the bridge would be sending now. */
   claimed(): Promise<any[]>;
-  /** Claim and ack everything due, so a case starts from an outbox with nothing queued. */
+  /** Claim and ack everything queued, so a case starts from an outbox with nothing queued. */
   drain(): Promise<void>;
   /** A turn started by pi-team-room's ambient pulse. */
   pulseTurn(text?: string): Promise<void>;
@@ -47,6 +47,12 @@ export interface Gateway {
   endRun(): Promise<void>;
   /** A tool call whose result is a real measurement from a running process. */
   measured(toolCallId: string, command: string, output: string): Promise<void>;
+  /**
+   * Move the stub session between idle and busy. Pi's `isIdle()` is `!runActive && !compacting`, so this is
+   * the one knob that covers both windows in which Pi refuses a prompt - and a suite that leaves it pinned
+   * to `true` can never see the gateway's queueing path run at all.
+   */
+  setIdle(idle: boolean): void;
   /** Unique text per call, so a case cannot collide with a real post or with another case. */
   marker(): string;
   runCommand(name: string, args?: string): Promise<string>;
@@ -74,8 +80,10 @@ export async function bootGateway(opts: { port: number; token: string; name: str
   const notices: string[] = [];
   const sentToUser: Array<{ text: string; opts?: any }> = [];
 
+  // Mutable, because the gateway's compaction guard asks the session directly rather than trusting events.
+  let idle = true;
   const ctx = {
-    isIdle: () => true,
+    isIdle: () => idle,
     abort: () => {},
     hasPendingMessages: () => false,
     ui: { notify: (text: string) => notices.push(text) },
@@ -135,7 +143,13 @@ export async function bootGateway(opts: { port: number; token: string; name: str
   }
 
   async function drain(): Promise<void> {
-    for (const item of await claimed()) await api(`/v1/outbox/${item.id}/ack`, { method: "POST", json: { ok: true, messageName: `spaces/sp1/messages/m-${item.id}` } });
+    // A read-only listing, so a drain never puts an entry back into the bridge's claim window: an entry
+    // that is still claimable is acked here, so the next case starts from an empty outbox.
+    const listing = (await api("/v1/outbox?list=1", { method: "GET" })).json?.items || [];
+    for (const item of listing) {
+      if (item.status !== "queued") continue;
+      await api(`/v1/outbox/${item.id}/ack`, { method: "POST", json: { ok: true, messageName: `spaces/sp1/messages/m-${item.id}` } });
+    }
   }
 
   // Pi's own shape: customType rides on the message, the text is in content[], and the run opens with
@@ -183,6 +197,9 @@ export async function bootGateway(opts: { port: number; token: string; name: str
       await fire("tool_execution_end", { toolCallId, toolName: "bash", isError: false, result: { content: [{ type: "text", text: output }] } });
     },
     marker: nextMarker,
+    setIdle: (value: boolean) => {
+      idle = value;
+    },
     runCommand: async (name: string, args = "") => {
       notices.length = 0;
       await commands.get(name)?.handler(args, ctx);

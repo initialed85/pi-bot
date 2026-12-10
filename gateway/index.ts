@@ -28,7 +28,7 @@
 //                          and `mixed` (a machine wake rode a person's run). An outbound entry also carries
 //                          `gateOrigin`: what the publish gate treated the run as, which differs from
 //                          `origin` only when mixed.
-//   POST /v1/outbound      {space, thread?, text, reason?, corrects?} -> 202 {id, status}; holds an
+//   POST /v1/outbound      {space, thread?, text, reason?, corrects?} -> 202 {id, status}; queues an
 //                         agent-initiated post for the bridge to send (the bridge is the only writer to
 //                         Chat). `reason` is the enum human|schedule|peer|correction, and the gateway
 //                         overrides it from the turn's real origin - see gateway/publish-policy.ts.
@@ -36,10 +36,14 @@
 //   POST /v1/outbox/:id/ack {ok, messageName?, error?, permanent?}
 //
 // The outbox is journaled to $PI_CHAT_OUTBOX_FILE (default <cwd>/.local/outbox.jsonl) and replayed at
-// activation, so a hold, a dedupe window and a `corrects:` handle survive `pi update --extensions`, a roll, or
-// a pod restart. What is deliberately NOT replayed: a post the bridge had claimed but never acked comes back
+// activation, so a dedupe window and a `corrects:` handle survive `pi update --extensions`, a roll, or a pod
+// restart. What is deliberately NOT replayed: a post the bridge had claimed but never acked comes back
 // failed rather than queued, because that state is indistinguishable from a delivery whose ack died, and a
 // second notification is worse than a lost retry. /v1/state reports {journal:{file,writable,records,restored}}.
+//
+// A post the gate authorizes goes to the outbox immediately and is sent by the bridge on its own clock.
+// Nothing waits for a human turn: the publish gate no longer holds a post, it flags what a turn did not
+// measure, and the bridge sends.
 //
 // The bridge polls /v1/turns/:id rather than holding an SSE stream. Polling survives a bridge
 // restart (the turn is still there), needs no reconnect/resync logic, and Chat's own rate limits
@@ -60,11 +64,9 @@ import {
   duplicateOf,
   figuresOf,
   gateOrigin,
-  holdLifetimeMs,
   isOriginNeutral,
   isPersonOrigin,
   looksLikeCorrection,
-  RELEASE_MAX_PER_TURN,
   resolveCorrection,
   type Origin,
   type Reason,
@@ -186,33 +188,22 @@ const MARKER = /\[pi-chat:([A-Za-z0-9_-]{3,40})\]/g;
  * the second line of defence, and it keeps the reference on the turn record so /status can say which
  * earlier turn a person was asking about.
  */
-/** A duration a person can read at a glance, at the scale the number actually has. */
-function fmtDur(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) return "0s";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const secs = Math.round(ms / 1000);
-  if (secs < 60) return `${secs}s`;
-  const mins = Math.round(secs / 60);
-  if (mins < 60) return `${mins}m`;
-  return `${Math.floor(mins / 60)}h${String(mins % 60).padStart(2, "0")}`;
-}
-
 const TURN_TOKEN = /\u27e6pi-chat ([0-9a-fA-F]{4,40})\u27e7/g;
 
 /** Space names Chat hands out: `spaces/AAAA…`, optionally with `/threads/AAAA…` on the end. */
 const SPACE_NAME = /^spaces\/[A-Za-z0-9_-]{3,64}(\/threads\/[A-Za-z0-9_-]{3,64})?$/;
 
-/** Outbound (agent-initiated) posts: how many the gateway will hold, how long a bridge claim stands,
- *  and how many times one post is retried before it is called a failure. */
+/** Outbound (agent-initiated) posts: how long a bridge claim stands, and how many times one post is
+ *  retried before it is called a failure. */
 /**
  * Where the outbox keeps itself across a restart, and how big it is allowed to get before it rewrites itself
  * from the live array. Append-only one-record-per-state-change, so replay is "last record for an id wins".
  *
- * It matters because the publish gate's memory lives in that array: a `held` post with a 6 h lifetime, the
- * 5-minute dedupe window, and the handle `corrects:` resolves against. Without a journal, a gateway reload -
- * which is what `pi update --extensions` and every roll does - silently drops the holds a person was going to
- * be told about, and leaves an agent holding a `corrects:` id that no longer means anything. Measured the
- * morning this was written: two corrections were refused for want of a handle that had died with the pod.
+ * It matters because the publish gate's memory lives in that array: the 5-minute dedupe window, the
+ * `corrects:` handle and the figure verdict. Without a journal, a gateway reload - which is what
+ * `pi update --extensions` and every roll does - silently drops the dedupe window and the figure verdict,
+ * and leaves an agent holding a `corrects:` id that no longer means anything. Measured the morning this
+ * was written: two corrections were refused for want of a handle that had died with the pod.
  */
 const OUTBOX_FILE = process.env.PI_CHAT_OUTBOX_FILE || join(process.cwd(), ".local", "outbox.jsonl");
 const OUTBOX_JOURNAL_MAX_BYTES = Number(process.env.PI_CHAT_OUTBOX_JOURNAL_MAX_BYTES ?? 4 << 20);
@@ -247,8 +238,8 @@ function journalAppend(entries: Outbound[]): string {
  *
  * It also reports the journal's writability, because /v1/state is the only place that says so and a boot
  * that cannot write its journal must not look healthy: journalState.ok starts false and only becomes true
- * after an append, so a fresh boot with a perfectly writable file reported `writable: false` while holds
- * were silently losing their durability.
+ * after an append, so a fresh boot with a perfectly writable file reported `writable: false` while the
+ * posts were silently losing their durability.
  */
 function journalLoad(): Outbound[] {
   if (!existsSync(OUTBOX_FILE)) {
@@ -318,35 +309,15 @@ const OUTBOUND_MAX_CHARS = 4000;
  * Publish-policy knobs. Every default is the strict setting the 2026-11-30 audit asked for; loosening one is
  * a deliberate act, and the gate logs which rule produced each decision so a change is measurable.
  */
-const PEER_FIGURE_MODE: "hold" | "figures-only" | "off" =
+// "hold" is accepted as the strict mode: the figure rule stops being a hold with the outbox's autonomy, so
+// the env knob's old name is kept as a harmless alias and the real name is "strict".
+const PEER_FIGURE_MODE: "strict" | "figures-only" | "off" =
   process.env.PI_CHAT_PEER_FIGURES === "figures-only" || process.env.PI_CHAT_PEER_FIGURES === "off"
     ? (process.env.PI_CHAT_PEER_FIGURES as "figures-only" | "off")
-    : "hold";
+    : "strict";
 const CORRECTION_MODE: "thread" | "legacy" = process.env.PI_CHAT_CORRECTIONS === "legacy" ? "legacy" : "thread";
 /** An identical body inside this window collapses into the earlier post. 5 minutes, per the audit. */
 const DEDUPE_MS = Number(process.env.PI_CHAT_DEDUPE_MS ?? 300_000);
-/**
- * Lifetime of a hold, which is the point at which it stops being "waiting for a human" and becomes a stale
- * assertion about to arrive after the decision it was written for. The defaults per origin live in
- * `holdLifetimeMs`; `PI_CHAT_HOLD_TTL_MS` overrides every origin with one number, and `PI_CHAT_HOLD_MS_*`
- * overrides one origin. Both exist because the default is a policy, not a constant, and because a hold that
- * cannot be shortened cannot be tested.
- */
-const HOLD_TTL_MS = Number(process.env.PI_CHAT_HOLD_TTL_MS ?? 0);
-/** Per-origin hold lifetime, for "peer holds are worth 20 minutes right now" without changing the others. */
-const HOLD_LIFETIME_OVERRIDES: Partial<Record<Origin, number>> = {};
-for (const [origin, key] of [
-  ["peer", "PI_CHAT_HOLD_MS_PEER"],
-  ["pulse", "PI_CHAT_HOLD_MS_PULSE"],
-  ["resume", "PI_CHAT_HOLD_MS_RESUME"],
-  ["schedule", "PI_CHAT_HOLD_MS_SCHEDULE"],
-  ["human", "PI_CHAT_HOLD_MS_HUMAN"],
-] as const) {
-  const value = Number(process.env[key] ?? 0);
-  if (Number.isFinite(value) && value > 0) HOLD_LIFETIME_OVERRIDES[origin] = value;
-}
-/** How many held posts one human turn releases; the rest keep waiting rather than arriving as a burst. */
-const RELEASE_MAX = Number(process.env.PI_CHAT_RELEASE_MAX ?? RELEASE_MAX_PER_TURN);
 /**
  * How many times one run may be refused for correction wording that names no target before the gate stops
  * arguing. Counted per turn, not per session: the rule exists to make the model pass `corrects:`, and a
@@ -374,11 +345,7 @@ interface Outbound {
   reason?: string;
   at: number;
   attempts: number;
-  /**
-   * "held" is the publish gate saying *not yet*: the bridge never claims it, and a human-origin turn
-   * releases it. "expired" is a held post that never met one.
-   */
-  status: "queued" | "held" | "delivered" | "failed" | "expired" | "dry-run";
+  status: "queued" | "delivered" | "failed" | "dry-run";
   error?: string;
   messageName?: string;
   claimedAt?: number;
@@ -386,16 +353,17 @@ interface Outbound {
   origin?: Origin;
   /**
    * What the *gate* treated it as. Equal to `origin` except on a mixed run, where a person opened the run and
-   * a wake rode it: the post is gated as machine work, and a held post of that kind should die on a machine
-   * hold lifetime (90 min) rather than sit for a day behind a claim nobody is waiting on.
+   * a wake rode it: the post is gated as machine work.
    */
   gateOrigin?: Origin;
   reasonClaimed?: string;
   reasonNote?: string;
   /** Outbox id or Chat message name of the post a correction corrects. */
   corrects?: string;
-  holdReason?: string;
-  releasedAt?: number;
+  /** What the figure rule found: figures this turn corroborated and figures it did not. */
+  figures?: { matched: string[]; unverified: string[]; noFigures: boolean };
+  /** The figure rule's own sentence, so a reader can see what was not measured. */
+  figureNote?: string;
   decidedAt?: number;
   /** How many identical sends this entry swallowed inside the dedupe window. */
   suppressedDuplicates?: number;
@@ -465,33 +433,36 @@ export default function activate(pi: ExtensionAPI) {
     turn.status = "running";
     turn.startedAt = Date.now();
     active = turn;
+    // The extension-facing sendUserMessage is fire-and-forget: a compaction refusal is swallowed into an
+    // internal error listener, not thrown at us. It can still throw synchronously when the runtime is
+    // being torn down, which is real and is handled below. The honest compaction handling is the
+    // `compacting` flag and the events around it - a queued turn is only ever sent when the flag says
+    // the session is rewritable, and leaveCompaction re-pumps when the end event arrives.
     try {
       pi.sendUserMessage(turn.content || []);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (isCompactionRefusal(message)) {
-        // The `compacting` flag is driven by events; this is the case where the events disagree with
-        // what Pi actually does. Put it back at the head of the queue, keep the order, and stop claiming
-        // the turn is running.
-        pending.unshift(turn);
-        turn.status = "queued";
-        turn.startedAt = undefined;
-        active = undefined;
-        note(turn);
-        holdForCompactionEnd();
-        return;
-      }
-      turn.status = "error";
-      turn.error = message;
-      turn.settledAt = Date.now();
+      // Synchronous tear-down: the send never started, so put the turn back rather than recording a
+      // run that never happened. The compacting flag is already true (pump would have returned), so this
+      // is the honest failure mode, not a refusal.
+      active = undefined;
+      pending.unshift(turn);
+      turn.status = "queued";
+      turn.startedAt = undefined;
+      note(turn);
+      log(`turn ${turn.id} returned to the queue: ${message}`);
+      return;
     }
     note(turn);
   }
 
-  /** The one sentence Pi throws while a compaction owns the session. */
-  function isCompactionRefusal(message: string | undefined): boolean {
-    return typeof message === "string" && /compaction is in progress/i.test(message);
-  }
+  /**
+   * The session runtime rejects every prompt while a compaction owns the session, and the extension-facing
+   * `pi.sendUserMessage` swallows that rejection into an internal error listener rather than throwing it at
+   * us. So nothing in this file can observe the refusal; the only honest handling is to not send at all -
+   * the `compacting` flag (set by `session_before_compact` and the watchdog) is what keeps a prompt out
+   * of the send call, and the end events are what pump the queue again.
+   */
 
   function holdForCompactionEnd() {
     if (!compacting) {
@@ -527,9 +498,9 @@ export default function activate(pi: ExtensionAPI) {
 
   const outbox: Outbound[] = [];
   /**
-   * Restore the journal before anything can post. The dedupe window, each hold's clock and the handles
+   * Restore the journal before anything can post. The dedupe window and the handles
    * `corrects:` resolves against all read this array, so an empty one after a reload is what turns a restart
-   * into amnesia: the hold is gone, the duplicate check forgets, and the agent is told to name an id that no
+   * into amnesia: the duplicate check forgets, and the agent is told to name an id that no
    * longer exists. It is a function called after `log` exists rather than inline, because it talks, and
    * `VERBOSE` is not initialised until a few lines below where this is defined.
    *
@@ -538,14 +509,22 @@ export default function activate(pi: ExtensionAPI) {
    * phone is worse than a retry that never happened. So it comes back `failed`, saying why.
    */
   function restoreOutbox(): void {
+    const now = Date.now();
     for (const o of journalLoad().slice(-OUTBOUND_CAP)) {
-      o.restoredAt = Date.now();
+      // A pre-removal journal record still says "held": the hold is gone, so it is restored as queued -
+      // the record is the post's own authorization to send.
+      if ((o as { status: string }).status === "held") {
+        o.status = "queued";
+        o.restoredAt = now;
+        outbox.push(o);
+        continue;
+      }
+      o.restoredAt = now;
       if (o.status === "queued" && (o.attempts || 0) > 0) {
         o.status = "failed";
         o.error = "not re-sent after a gateway restart: the bridge had claimed it without acking, which cannot be told apart from a delivery whose ack died with the process";
       }
       outbox.push(o);
-      if (o.status === "held") log(`${o.id} held post restored from the journal: ${holdClock(o, Date.now())}`);
     }
     journalState.restored = outbox.filter((o) => o.restoredAt).length;
     if (journalState.restored) log(`outbox journal: ${journalState.records} record(s) at ${OUTBOX_FILE}, ${journalState.restored} post(s) restored`);
@@ -553,7 +532,7 @@ export default function activate(pi: ExtensionAPI) {
   }
   /**
    * The gate's own trail. Off by default because the outbox record is the durable one - every post carries
-   * its resolved reason, its measured origin and the rule that held it - and this exists for the pod where
+   * its resolved reason, its measured origin and the figure rule's verdict - and this exists for the pod where
    * somebody is trying to find out why a post did not arrive. PI_CHAT_GATEWAY_LOG=1 turns it on.
    */
   const VERBOSE = process.env.PI_CHAT_GATEWAY_LOG === "1";
@@ -573,7 +552,7 @@ export default function activate(pi: ExtensionAPI) {
   const toolArgs = new Map<string, string>();
   const FIGURE_CAP = 4000;
 
-  /** queueOutbound takes a post from the tool or the HTTP surface and holds it for the bridge to send. */
+  /** queueOutbound takes a post from the tool or the HTTP surface and queues it for the bridge to send. */
   /** What the publish gate hands queueOutbound. */
   interface QueueInput {
     space?: string;
@@ -585,9 +564,9 @@ export default function activate(pi: ExtensionAPI) {
     reasonClaimed?: string;
     reasonNote?: string;
     corrects?: string;
-    /** The gate's decision. "held" is queued but never claimed by the bridge until a human turn releases it. */
-    gateStatus?: "queued" | "held";
-    holdReason?: string;
+    /** The figure rule's verdict for this post, so the record says what was not measured. */
+    figures?: { matched: string[]; unverified: string[]; noFigures: boolean };
+    figureNote?: string;
     /** What the gate treated the run as, which differs from `origin` only on a mixed run. */
     gateOrigin?: Origin;
   }
@@ -603,8 +582,6 @@ export default function activate(pi: ExtensionAPI) {
     const thread = typeof input.thread === "string" ? input.thread.trim() : "";
     if (thread && !SPACE_NAME.test(thread)) return { ok: false, error: `thread must look like "spaces/…/threads/…" (got ${JSON.stringify(thread)})` };
     const now = Date.now();
-    expireHeld(now);
-    const held = !dryRun && input.gateStatus === "held";
     const entry: Outbound = {
       id: randomUUID().slice(0, 16),
       space,
@@ -612,13 +589,14 @@ export default function activate(pi: ExtensionAPI) {
       reason: typeof input.reason === "string" ? input.reason.slice(0, 60) : undefined,
       at: now,
       attempts: 0,
-      status: dryRun ? "dry-run" : input.gateStatus || "queued",
+      status: dryRun ? "dry-run" : "queued",
       origin: input.origin,
       gateOrigin: input.gateOrigin,
       reasonClaimed: input.reasonClaimed,
       reasonNote: input.reasonNote,
       corrects: input.corrects,
-      holdReason: held ? input.holdReason : undefined,
+      figures: input.figures,
+      figureNote: input.figureNote,
       decidedAt: dryRun ? undefined : now,
     };
     if (thread) entry.thread = thread;
@@ -636,80 +614,13 @@ export default function activate(pi: ExtensionAPI) {
     while (outbox.length > OUTBOUND_CAP) outbox.shift();
     journalAppend([entry]);
     journalCompact(outbox);
-    if (entry.status === "held") log(`${entry.id} held (${entry.holdReason || "publish gate"}) ${entry.space} "${entry.text.replace(/\s+/g, " ").slice(0, 60)}"`);
-    else log(`${entry.id} queued outbound ${entry.space}${entry.thread ? " in-thread" : ""} "${entry.text.replace(/\s+/g, " ").slice(0, 60)}"${entry.reason ? ` [${entry.reason}]` : ""}`);
+    log(`${entry.id} queued outbound ${entry.space}${entry.thread ? " in-thread" : ""} "${entry.text.replace(/\s+/g, " ").slice(0, 60)}"${entry.reason ? ` [${entry.reason}]` : ""}${entry.figures?.unverified.length ? ` [unverified: ${entry.figures.unverified.join(",")}]` : ""}`);
     return { ok: true, entry };
-  }
-
-  /** A held post whose window has passed is dropped, with the reason left on the record. */
-  function expireHeld(now: number): void {
-    const changed: Outbound[] = [];
-    for (const o of outbox) {
-      if (!expired(o, now)) continue;
-      o.status = "expired";
-      // "held 21h without a human-origin turn" tells a reader nothing about why it stopped mattering; the
-      // lifetime is per origin, so name both numbers.
-      o.error = `no human-origin turn to release it within ${fmtDur(holdLifetime(o))}, the ${o.origin || "unknown"}-origin hold lifetime; it waited ${fmtDur(now - o.at)}`;
-      changed.push(o);
-      log(`${o.id} held post expired: ${o.text.replace(/\s+/g, " ").slice(0, 60)}`);
-    }
-    journalAppend(changed);
-  }
-
-  /**
-   * Called when a human turn starts. Holding a machine-origin post exists so a person sees the claim before it
-   * becomes a notification; releasing it on the next human turn makes silence the worst case rather than loss.
-   */
-  function releaseHeld(where: string): number {
-    const now = Date.now();
-    // Mark the ones that have run out first, so a human turn leaves behind a record that reads "expired", not
-    // a hold that is quietly unreleasable.
-    expireHeld(now);
-    // Oldest first: the claim a person has been waiting on longest is the one worth their attention, and the
-    // cap is what stops a single human turn turning nine suppressed posts into nine simultaneous ones.
-    const waiting = outbox.filter((o) => o.status === "held" && !expired(o, now));
-    const due = waiting.slice(0, Math.max(0, RELEASE_MAX));
-    for (const o of due) {
-      o.status = "queued";
-      o.releasedAt = now;
-      o.holdReason = undefined;
-      log(`${o.id} released (${where}): ${o.text.replace(/\s+/g, " ").slice(0, 60)}`);
-    }
-    journalAppend(due);
-    if (waiting.length > due.length) {
-      log(`${waiting.length - due.length} held post(s) left waiting: this turn releases ${RELEASE_MAX}`);
-    }
-    return due.length;
-  }
-
-  /** The lifetime this entry's origin gets. */
-  function holdLifetime(o: Outbound): number {
-    // A mixed run is gated as machine work, so its hold dies on the machine lifetime: sitting on a prose
-    // claim for a day, behind the one human turn in a hundred this session gets, is the behaviour the
-    // per-origin lifetimes were introduced to stop.
-    const origin = ((o.gateOrigin || o.origin) || "unknown") as Origin;
-    return HOLD_TTL_MS > 0 ? HOLD_TTL_MS : holdLifetimeMs(origin, HOLD_LIFETIME_OVERRIDES);
-  }
-
-  function expired(o: Outbound, now: number): boolean {
-    if (o.status !== "held") return false;
-    return now - o.at > holdLifetime(o);
-  }
-
-  /** How long a hold has left, for the outbox listing. Nobody reads "held 21h" as an explanation. */
-  function holdClock(o: Outbound, now: number): string {
-    const lifetime = holdLifetime(o);
-    const heldFor = now - o.at;
-    const left = lifetime - heldFor;
-    return left <= 0
-      ? `held ${fmtDur(heldFor)} of ${fmtDur(lifetime)} - expired, will not be posted`
-      : `held ${fmtDur(heldFor)} of ${fmtDur(lifetime)}, ${fmtDur(left)} left; releases with a human turn (max ${RELEASE_MAX} per turn)`;
   }
 
   /** takeOutbox hands the bridge everything due: queued, or claimed long enough ago that the claim lapsed. */
   function takeOutbox(): Outbound[] {
     const now = Date.now();
-    expireHeld(now);
     const due = outbox.filter((o) => o.status === "queued" && (!o.claimedAt || now - o.claimedAt > OUTBOUND_CLAIM_MS));
     for (const o of due) {
       o.claimedAt = now;
@@ -985,12 +896,10 @@ export default function activate(pi: ExtensionAPI) {
         active = turn;
       }
       const owner = active!;
-      // A human turn both sets the reason a post may claim and releases whatever the gate held: that is the
-      // promise a hold makes, that the claim reaches a person rather than being lost.
+      // A human turn sets the reason a post may claim. Posts are no longer held for it to release: the
+      // outbox sends autonomously, so nothing waits here.
       if (owner.origin && owner.origin !== "human") owner.mixed = true;
       owner.origin = "human";
-      const released = releaseHeld("human Chat turn");
-      if (released) log(`${released} held post(s) released by a human turn`);
       if (refs.length) {
         owner.refs = Array.from(new Set([...(owner.refs ?? []), ...refs]));
       }
@@ -1260,9 +1169,8 @@ export default function activate(pi: ExtensionAPI) {
         activeTurn: active?.id,
         turns: order.length,
         outbox: outbox.filter((o) => o.status === "queued").length,
-        held: outbox.filter((o) => o.status === "held").length,
         // Whether the outbox will still be here after a reload, and how much of it came back. A gateway that
-        // cannot write its journal keeps working and quietly loses its holds, which is exactly the state
+        // cannot write its journal keeps working and quietly loses its posts, which is exactly the state
         // somebody needs to notice without reading this file.
         journal: { file: journalState.file, writable: journalState.ok || journalState.records === 0, records: journalState.records, restored: journalState.restored, error: journalState.error || undefined },
         commands: pi.getCommands().length,
@@ -1338,50 +1246,67 @@ export default function activate(pi: ExtensionAPI) {
       // Chat turns. The bridge will not relay a machine-origin run's text into a room, and that rule needs
       // this line to mean anything.
       turn.origin = "human";
-      const busy = Boolean(active) && !ctxRef?.isIdle();
+      // Ask the session rather than trusting the event flag. `isIdle()` is `!runActive && !compacting`, so
+      // one probe covers both windows Pi refuses a send in, and it covers the one the flag cannot: a
+      // compaction that owns the session while no run is active. That shape lost Ed's Chat message at
+      // 2026-12-10T11:56Z - `busy` was false because there was no run to be busy in, so this fell through to
+      // a plain send, and Pi threw "Cannot submit a prompt while compaction is in progress". Nothing here
+      // can catch that refusal afterwards: pi.sendUserMessage routes it into runner.emitError (agent-session
+      // .js:2910) and ExtensionAPI does not expose runner.onError, so the only honest handling is not to send.
+      const sessionIdle = ctxRef ? ctxRef.isIdle() : true;
+      const busy = Boolean(active) && !sessionIdle;
       // Only a steer joins the run that is going. A follow-up waits for it, so it keeps its own turn -
-      // without that, every Chat message sent while Pi was busy got the same single answer.
-      const folding = busy && deliverAs === "steer";
-      // During a compaction nothing is running to fold into and Pi refuses the send outright, so every
-      // delivery mode becomes a queue. The answer is the same one it would have been a minute later.
-      const queued = (busy && deliverAs === "followUp") || compacting;
+      // without that, every Chat message sent while Pi was busy got the same single answer. And no steer
+      // or follow-up folds while a compaction owns the session: Pi refuses the send outright (the
+      // extension-facing pi.sendUserMessage does not propagate that refusal - it swallows it into an error
+      // listener - so a steer sent during one would silently vanish), so every delivery mode becomes a
+      // queue. The answer is the same one it would have been a minute later.
+      const folding = busy && !compacting && deliverAs === "steer";
+      // Pi refuses a prompt whenever the session is not idle, so anything that cannot fold into the run that is
+      // going has to wait. `compacting` is what the events reported; `!sessionIdle` is what they missed - an
+      // idle compaction with no run attached reports neither, and that is the shape that lost the message.
+      const queued = compacting || (!sessionIdle && !folding) || (busy && deliverAs === "followUp");
       turn.content = content;
       note(turn);
-      try {
-        if (folding) {
-          // Streaming: Pi needs to be told how to queue it. A steer lands between tool calls, which is
-          // the Chat UX people expect ("stop, use the other branch").
+      if (folding) {
+        // Streaming: Pi needs to be told how to queue it. A steer lands between tool calls, which is
+        // the Chat UX people expect ("stop, use the other branch").
+        try {
           pi.sendUserMessage(content, { deliverAs });
-          if (!active!.inputs.some((existing) => existing.id === id)) active!.inputs.push(turn.inputs[0]);
-          turns.set(id, active!);
-          if (!order.includes(id)) order.push(id);
-        } else if (queued) {
+        } catch (error) {
+          // Synchronous tear-down (runtime not active). The refusal is not observable here, but a thrown
+          // error is real: the turn was not folded into a run, so it queues rather than looks like it ran.
           turn.status = "queued";
           pending.push(turn);
-        } else {
-          pi.sendUserMessage(content);
-          active = turn;
-          turn.startedAt = Date.now();
-        }
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (isCompactionRefusal(message)) {
-          // Same story from the other direction: Pi said no, so we hold it and send it when the context
-          // rewrite finishes, rather than handing the human an error for a message that is not lost.
-          turn.status = "queued";
-          pending.unshift(turn);
-          compacting = true;
-          compactSince = Date.now();
-          holdForCompactionEnd();
           note(turn);
+          sendJson(response, 202, { ok: true, turnId: id, folded: false, id, queued: true });
+          return;
+        }
+        if (!active!.inputs.some((existing) => existing.id === id)) active!.inputs.push(turn.inputs[0]);
+        turns.set(id, active!);
+        if (!order.includes(id)) order.push(id);
+      } else if (queued) {
+        turn.status = "queued";
+        pending.push(turn);
+        // A queue that exists only because a compaction owns the session says so: it is not a
+        // follow-up waiting for the current run, and the caller may want to give the turn a moment.
+        if (compacting) {
           sendJson(response, 202, { ok: true, turnId: id, folded: false, id, queued: true, compacting: true });
           return;
         }
-        turn.status = "error";
-        turn.error = message;
-        turn.settledAt = Date.now();
-        sendJson(response, 500, { error: turn.error, id });
-        return;
+      } else {
+        try {
+          pi.sendUserMessage(content);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          turn.status = "error";
+          turn.error = message;
+          turn.settledAt = Date.now();
+          sendJson(response, 500, { error: turn.error, id });
+          return;
+        }
+        active = turn;
+        turn.startedAt = Date.now();
       }
       sendJson(response, 202, { ok: true, turnId: folding ? active!.id : id, folded: folding, id, queued });
       return;
@@ -1454,9 +1379,9 @@ export default function activate(pi: ExtensionAPI) {
         reasonClaimed: typeof body.reason === "string" ? body.reason : undefined,
         reasonNote: gate.note,
         corrects: gate.corrected,
-        gateStatus: gate.gateStatus,
+        figures: gate.figures,
+        figureNote: gate.figureNote,
         gateOrigin: gate.gateOrigin,
-        holdReason: gate.holdReason,
       });
       if (!result.ok) {
         sendJson(response, 400, { error: result.error });
@@ -1471,15 +1396,23 @@ export default function activate(pi: ExtensionAPI) {
         origin: gate.origin,
         gateOrigin: result.entry.gateOrigin,
         duplicateOf: result.duplicateOf,
-        holdReason: result.entry.holdReason,
+        figures: result.entry.figures,
+        figureNote: result.entry.figureNote,
       });
       return;
     }
 
     if (method === "GET" && url === "/v1/outbox") {
-      // The bridge is the only reader; the claim is recorded here so a bridge that dies mid-post cannot
-      // take the same entry again until the claim lapses.
+      // The bridge is the only claiming reader; the claim is recorded here so a bridge that dies mid-post
+      // cannot take the same entry again until the claim lapses.
       sendJson(response, 200, { items: takeOutbox() });
+      return;
+    }
+
+    // A read-only listing, for operators and the integration harness: it never claims, so it cannot
+    // produce a second send for an entry a bridge is about to post.
+    if (method === "GET" && url.startsWith("/v1/outbox?") && new URL(url, "http://x").searchParams.get("list") === "1") {
+      sendJson(response, 200, { items: outbox.map((o) => ({ id: o.id, status: o.status, space: o.space, text: o.text, at: o.at, attempts: o.attempts, reason: o.reason, origin: o.origin, gateOrigin: o.gateOrigin, figures: o.figures, figureNote: o.figureNote, error: o.error, suppressedDuplicates: o.suppressedDuplicates, restoredAt: o.restoredAt })) });
       return;
     }
 
@@ -1547,6 +1480,16 @@ export default function activate(pi: ExtensionAPI) {
     return best;
   }
 
+  /** One sentence telling the model what the figure rule found, so an unverified number is never
+   *  presented as measured. */
+  function figureFlag(gate: { figures?: { matched: string[]; unverified: string[]; noFigures: boolean } }): string {
+    const f = gate.figures;
+    if (!f) return "";
+    if (f.unverified.length) return `Figures not produced by this turn's tool output: ${f.unverified.slice(0, 6).join(", ")}. Do not present them as measured.`;
+    if (f.noFigures) return "The post states no number; do not present it as a measurement.";
+    return "";
+  }
+
   interface GateResult {
     ok: boolean;
     error?: string;
@@ -1555,10 +1498,9 @@ export default function activate(pi: ExtensionAPI) {
     note?: string;
     space: string;
     thread?: string;
-    gateStatus?: "queued" | "held";
-    holdReason?: string;
     gateOrigin?: Origin;
     figures?: { matched: string[]; unverified: string[]; noFigures: boolean };
+    figureNote?: string;
     corrected?: string;
     duplicateOf?: string;
   }
@@ -1570,7 +1512,7 @@ export default function activate(pi: ExtensionAPI) {
    *   1. who started this turn - read off the transcript, not off `reason`;
    *   2. if a correction, where does it belong - the thread of the post it corrects, never a new root claim;
    *   3. if nobody asked (a peer wake or an ambient pulse), does this post contain a number this turn
-   *      actually measured - if not, it is held, not sent.
+   *      actually measured - if not, the post is still sent, and the record says what was not measured.
    * Dedupe of an identical body inside 5 minutes happens in queueOutbound so both surfaces get it.
    */
   function gatePost(input: { space: string; thread?: string; text: string; reason?: string; corrects?: string }): GateResult {
@@ -1585,7 +1527,7 @@ export default function activate(pi: ExtensionAPI) {
     let space = input.space;
     let thread = (input.thread || "").trim() || undefined;
     let corrected: string | undefined;
-    const out: GateResult = { ok: true, reason: decided.reason, origin, gateOrigin: gate, space, thread, note: decided.note, gateStatus: "queued" };
+    const out: GateResult = { ok: true, reason: decided.reason, origin, gateOrigin: gate, space, thread, note: decided.note };
     if (turn?.mixed && isPersonOrigin(origin)) out.note = `${decided.note || ""} the run also carried a machine wake, so the post is gated as machine-origin`.trim();
     if (decided.reason === "correction") {
       const verdict = resolveCorrection({ space, thread, corrects: input.corrects, outbox, mode: CORRECTION_MODE });
@@ -1620,12 +1562,11 @@ export default function activate(pi: ExtensionAPI) {
     if (decided.reason === "peer") {
       const verdict = checkFigures({ text: input.text, toolTexts: turn ? turnFigures.get(turn.id) || [] : [], mode: PEER_FIGURE_MODE });
       out.figures = { matched: verdict.matched, unverified: verdict.unverified, noFigures: verdict.noFigures };
-      if (!verdict.ok) {
-        out.gateStatus = "held";
-        out.holdReason = turn?.mixed && isPersonOrigin(origin)
-          ? `${verdict.reason} - and the run also carried a machine wake, so a post nobody asked about is gated as machine-origin`
-          : verdict.reason;
-      }
+      // The record carries what was not measured, whatever the verdict: the post is sent either way.
+      out.figureNote = turn?.mixed && isPersonOrigin(origin)
+        ? `${verdict.reason} - and the run also carried a machine wake, so the post is gated as machine-origin`
+        : verdict.reason;
+      if (!verdict.ok) out.note = `${out.note || ""} ${out.figureNote}`.trim();
     }
     return out;
   }
@@ -1647,7 +1588,7 @@ export default function activate(pi: ExtensionAPI) {
     name: "chat_post",
     label: "Chat post",
     description:
-      "Post a message into Google Chat that is not the answer to a Chat message. The gateway resolves `reason` from the origin of the current turn (human|schedule|peer|correction) and overrides a self-reported one: a peer- or pulse-origin post is held unless it carries a figure this turn's own tool output produced, and a correction is routed into the thread of the post it corrects. The bridge only sends posts whose space is in its PI_CHAT_OUTBOUND_SPACES allowlist, and it refuses the rest.",
+      "Post a message into Google Chat that is not the answer to a Chat message. The gateway resolves `reason` from the origin of the current turn (human|schedule|peer|correction) and overrides a self-reported one, and a correction is routed into the thread of the post it corrects. The bridge only sends posts whose space is in its PI_CHAT_OUTBOUND_SPACES allowlist, and it refuses the rest.",
     promptSnippet: "Post into a Chat space or thread without a Chat message prompting it",
     promptGuidelines: [
       "Publish-first applies to a question about a live state, not to a number: for a figure, measure it in this turn and quote where it came from, because a Chat notification cannot be unsaid.",
@@ -1655,7 +1596,7 @@ export default function activate(pi: ExtensionAPI) {
       "A correction passes corrects: an outbox id, a Chat message name, or the thread it belongs to; it lands in that thread and never as a new root message.",
       "An identical body inside 5 minutes collapses into the earlier post, including a retry aimed at a different space.",
       "Do not use chat_post to narrate progress or to report what you are about to do; post the thing a person needed to hear, once.",
-      "A chat_post result saying 'queued' means it is NOT in Chat yet - if it matters that it landed, say so rather than claiming it posted. 'held' means nobody has seen it and it waits for a human turn.",
+      "A chat_post result saying 'queued' means it is NOT in Chat yet - if it matters that it landed, say so rather than claiming it posted. A figure the gate could not corroborate is reported on the result, not hidden; do not present it as measured.",
     ],
     parameters: Type.Object({
       text: Type.String({ description: "Markdown text to post. Keep it self-contained: a person reading it cold in a room has no idea you asked this question." }),
@@ -1709,7 +1650,7 @@ export default function activate(pi: ExtensionAPI) {
               ].join("\n"),
             }
           ],
-          details: { ok: true, dryRun: true, name: body.body.name, mentions: body.mentions, reason: gate.reason, origin: gate.origin },
+          details: { ok: true, dryRun: true, name: body.body.name, mentions: body.mentions, reason: gate.reason, origin: gate.origin, gateOrigin: gate.gateOrigin },
         };
       }
       const queued = queueOutbound({
@@ -1721,9 +1662,9 @@ export default function activate(pi: ExtensionAPI) {
         reasonClaimed: params.reason,
         reasonNote: gate.note,
         corrects: params.corrects,
-        gateStatus: gate.gateStatus,
+        figures: gate.figures,
+        figureNote: gate.figureNote,
         gateOrigin: gate.gateOrigin,
-        holdReason: gate.holdReason,
       });
       if (!queued.ok) {
         return { content: [{ type: "text", text: `chat_post refused before queueing: ${queued.error}` }], details: { ok: false } };
@@ -1737,25 +1678,7 @@ export default function activate(pi: ExtensionAPI) {
               text: `Not posted: this is the same text as ${entry.id}, ${entry.status}${entry.suppressedDuplicates ? `, ${entry.suppressedDuplicates} identical send(s) collapsed into it` : ""}. If it needs to go out again, say something different - the reader has already seen this.`,
             }
           ],
-          details: { ok: true, duplicateOf: entry.id, status: entry.status, reason: gate.reason, origin: gate.origin },
-        };
-      }
-      if (entry.status === "held") {
-        return {
-          content: [
-            {
-              type: "text",
-              text: [
-                `Held in the outbox, NOT posted to Chat. This turn is ${gate.origin}-origin${gate.gateOrigin && gate.gateOrigin !== gate.origin ? ` (gated as ${gate.gateOrigin}, because the run also carried a machine wake)` : ""}, and the figure rule for a turn nobody asked about says: ${entry.holdReason}.`,
-                gate.figures ? `figures in the post: ${gate.figures.matched.length} corroborated, ${gate.figures.unverified.length} not${gate.figures.noFigures ? " (the post states no number)" : ""}` : "",
-                `It goes out on its own if a human turn arrives, and it is dropped if none does: ${holdClock(entry, Date.now())}. Otherwise either measure it in this turn and repost, or answer here.`,
-                "A human turn releases at most 3 held posts, oldest first, so a hold you want released soon is not guaranteed a slot.",
-              ]
-                .filter(Boolean)
-                .join("\n"),
-            }
-          ],
-          details: { ok: true, id: entry.id, status: "held", reason: gate.reason, origin: gate.origin, holdReason: entry.holdReason, note: gate.note },
+          details: { ok: true, duplicateOf: entry.id, status: entry.status, reason: gate.reason, origin: gate.origin, gateOrigin: gate.gateOrigin },
         };
       }
       // Wait a little for the bridge's ack, so the tool reports a delivery rather than an intention. The
@@ -1769,14 +1692,16 @@ export default function activate(pi: ExtensionAPI) {
       if (entry.status === "delivered") {
         // The outbox id goes in the visible text, not only in `details`, because it is the handle a later
         // correction has to pass as `corrects:` - and a correction cannot be written without it.
-        return { content: [{ type: "text", text: `Posted to the ${where}. Chat message: ${entry.messageName || "(name not returned)"} (id ${entry.id})` }], details: { ok: true, id: entry.id, messageName: entry.messageName, reason: gate.reason, origin: gate.origin, note: gate.note } };
+        const flag = figureFlag(gate);
+        return { content: [{ type: "text", text: `Posted to the ${where}. Chat message: ${entry.messageName || "(name not returned)"} (id ${entry.id})${flag ? ` ${flag}` : ""}` }], details: { ok: true, id: entry.id, messageName: entry.messageName, reason: gate.reason, origin: gate.origin, gateOrigin: gate.gateOrigin, note: gate.note, figures: gate.figures, figureNote: gate.figureNote } };
       }
       if (entry.status === "failed") {
-        return { content: [{ type: "text", text: `The bridge will not post this (${where}): ${entry.error || "it gave up after " + entry.attempts + " attempts"}` }], details: { ok: false, id: entry.id, reason: gate.reason, origin: gate.origin } };
+        return { content: [{ type: "text", text: `The bridge will not post this (${where}): ${entry.error || "it gave up after " + entry.attempts + " attempts"}` }], details: { ok: false, id: entry.id, reason: gate.reason, origin: gate.origin, gateOrigin: gate.gateOrigin } };
       }
+      const flag = figureFlag(gate);
       return {
-        content: [{ type: "text", text: `Queued for the ${where} (id ${entry.id}) - the bridge has not confirmed the post yet. If it matters that it landed, check later or say it is queued.` }],
-        details: { ok: true, queued: true, id: entry.id, reason: gate.reason, origin: gate.origin, note: gate.note },
+        content: [{ type: "text", text: `Queued for the ${where} (id ${entry.id}) - the bridge has not confirmed the post yet. If it matters that it landed, check later or say it is queued.${flag ? ` ${flag}` : ""}` }],
+        details: { ok: true, queued: true, id: entry.id, reason: gate.reason, origin: gate.origin, gateOrigin: gate.gateOrigin, note: gate.note, figures: gate.figures, figureNote: gate.figureNote },
       };
     },
   });
@@ -1794,9 +1719,8 @@ export default function activate(pi: ExtensionAPI) {
         const flags = [
           o.restoredAt ? "from journal" : "",
           o.reason ? `${o.reason}/${o.origin || "?"}` : "",
-          // An expired hold has nothing left to explain about the clock; its error already carries the lifetime.
-          o.status === "expired" ? o.error || "" : o.holdReason ? `held: ${o.holdReason} - ${holdClock(o, Date.now())}` : "",
-          o.status === "expired" ? "" : o.error ? o.error.slice(0, 50) : "",
+          o.figures?.unverified.length ? `unverified: ${o.figures.unverified.slice(0, 4).join(",")}` : "",
+          o.error ? o.error.slice(0, 50) : "",
           o.suppressedDuplicates ? `x${o.suppressedDuplicates + 1}` : "",
         ]
           .filter(Boolean)
