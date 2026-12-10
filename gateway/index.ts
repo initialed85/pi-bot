@@ -50,7 +50,7 @@
 // make sub-second progress updates pointless anyway.
 
 import { randomUUID, timingSafeEqual } from "node:crypto";
-import { appendFileSync, accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { Type } from "typebox";
@@ -454,6 +454,36 @@ export default function activate(pi: ExtensionAPI) {
       return;
     }
     note(turn);
+    // The queue is empty now, so the hint that made idle-compaction decline no longer describes anything.
+    if (!pending.length) releaseHumanPending();
+  }
+
+  /**
+   * The write half of idle-compaction's human-pending gate (pi-ed, 2026-12-10). While a person's Chat message
+   * waits here, a compaction started on this pod would make them wait behind something they did not ask for,
+   * so the file says "a human is pending" and idle-compaction declines while it exists.
+   *
+   * It is a hint, never a lock: the write is best-effort, the file is refreshed on every hold so a live queue
+   * never looks stale, and pi-ed bounds the decline by age - a pod that dies leaves an old file behind and the
+   * scheduler still compacts. Env is the seam the tests use; the default is the shared gate directory.
+   */
+  const humanPendingFile = () => process.env.PI_CHAT_HUMAN_PENDING_FILE || "/workspace/.pi/idle-compaction/human-pending";
+
+  function holdHumanPending(what: string) {
+    try {
+      mkdirSync(dirname(humanPendingFile()), { recursive: true });
+      writeFileSync(humanPendingFile(), `${process.pid} ${new Date().toISOString()} ${what}\n`);
+    } catch {
+      // A gateway that cannot write a hint still owes the person their message: the queue is the guarantee.
+    }
+  }
+
+  function releaseHumanPending() {
+    try {
+      if (existsSync(humanPendingFile())) unlinkSync(humanPendingFile());
+    } catch {
+      // Same reasoning: leaving the file is the bounded-degrade direction, removing it is best-effort.
+    }
   }
 
   /**
@@ -749,6 +779,7 @@ export default function activate(pi: ExtensionAPI) {
 
   off.push(
     pi.on("session_shutdown", async () => {
+      releaseHumanPending();
       // The event handlers Pi gave us back are cheap to drop, and the timers attached to them are not:
       // an uncleared 1 s interval keeps the process of a `pi --print` run alive after the session ends,
       // which is exactly what a test that boots the extension discovers the hard way.
@@ -1278,6 +1309,7 @@ export default function activate(pi: ExtensionAPI) {
           // error is real: the turn was not folded into a run, so it queues rather than looks like it ran.
           turn.status = "queued";
           pending.push(turn);
+          holdHumanPending(`steer refused by a tearing-down runtime, turn ${id}`);
           note(turn);
           sendJson(response, 202, { ok: true, turnId: id, folded: false, id, queued: true });
           return;
@@ -1288,6 +1320,7 @@ export default function activate(pi: ExtensionAPI) {
       } else if (queued) {
         turn.status = "queued";
         pending.push(turn);
+        holdHumanPending(`turn ${id} waiting on ${compacting ? "compaction" : "the run in flight"}`);
         // A queue that exists only because a compaction owns the session says so: it is not a
         // follow-up waiting for the current run, and the caller may want to give the turn a moment.
         if (compacting) {
