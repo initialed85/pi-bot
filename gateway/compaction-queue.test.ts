@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -26,10 +26,12 @@ test("a Chat message that arrives during a compaction waits in the queue instead
     token: "compaction-queue-test",
     name: "compaction-queue",
     // The shared gate directory is fleet state: a suite that wrote there would tell every other pod's
-    // idle-compaction that a person is waiting on this pod's message.
-    env: { PI_CHAT_HUMAN_PENDING_FILE: join(mkdtempSync(join(tmpdir(), "pi-human-pending-")), "human-pending") },
+    // idle-compaction that a person is waiting on this pod's message. The directory is the seam, not the
+    // filename, so the naming contract below is the one under test rather than an override's.
+    env: { PI_CHAT_HUMAN_PENDING_DIR: mkdtempSync(join(tmpdir(), "pi-human-pending-")) },
   });
-  const flag = process.env.PI_CHAT_HUMAN_PENDING_FILE!;
+  const gateDir = process.env.PI_CHAT_HUMAN_PENDING_DIR!;
+  const flags = () => readdirSync(gateDir).filter((name) => name.startsWith("human-pending"));
 
   gw.setIdle(false);
   const posted = await gw.api("/v1/prompt", {
@@ -39,10 +41,12 @@ test("a Chat message that arrives during a compaction waits in the queue instead
   assert.equal(posted.status, 202);
   assert.equal(posted.json?.queued, true, `nothing may be sent into a refusal: ${JSON.stringify(posted.json)}`);
   assert.equal(gw.sentToUser.length, 0, `a send here is the lost message: ${JSON.stringify(gw.sentToUser)}`);
-  // pi-ed's read half: idle-compaction declines while this file exists, so the person is not made to wait
-  // behind a compaction they did not ask for.
-  assert.ok(existsSync(flag), `a held human turn has to be visible to the scheduler: ${flag}`);
-  assert.match(readFileSync(flag, "utf8"), /c0ffee0000000001/, "and the row should say whose turn is waiting");
+  // pi-ed's read half: any file whose basename starts with `human-pending` refuses a compaction while it is
+  // under 15 minutes old, and the per-writer suffix is what makes removal owned by this gateway alone.
+  const flagNames = flags();
+  assert.equal(flagNames.length, 1, `a held human turn has to be visible to the scheduler: ${gateDir}`);
+  assert.match(flagNames[0], /^human-pending\.[A-Za-z0-9_.-]+$/, `the prefix is the whole contract: ${flagNames[0]}`);
+  assert.match(readFileSync(join(gateDir, flagNames[0]), "utf8"), /c0ffee0000000001/, "and the row should say whose turn is waiting");
   const held = (await gw.api("/v1/turns/c0ffee0000000001")).json;
   assert.equal(held.status, "queued", `the bridge needs to see it waiting, not running: ${JSON.stringify(held)}`);
 
@@ -50,7 +54,7 @@ test("a Chat message that arrives during a compaction waits in the queue instead
   gw.setIdle(true);
   await gw.fire("session_compact", {});
   assert.equal(gw.sentToUser.length, 1, `the held message should go out once compaction ends: ${JSON.stringify(gw.sentToUser)}`);
-  assert.ok(!existsSync(flag), "and the gate must open again once the queue is empty, or compaction never resumes");
+  assert.ok(flags().length === 0, "and the gate must open again once the queue is empty, or compaction never resumes");
   assert.match(JSON.stringify(gw.sentToUser[0]), /fix something/, "and it should be this person's message");
   const running = (await gw.api("/v1/turns/c0ffee0000000001")).json;
   assert.equal(running.status, "running", `it is the live turn now: ${JSON.stringify(running)}`);

@@ -53,6 +53,7 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { appendFileSync, accessSync, constants, existsSync, mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { hostname } from "node:os";
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
@@ -464,10 +465,25 @@ export default function activate(pi: ExtensionAPI) {
    * so the file says "a human is pending" and idle-compaction declines while it exists.
    *
    * It is a hint, never a lock: the write is best-effort, the file is refreshed on every hold so a live queue
-   * never looks stale, and pi-ed bounds the decline by age - a pod that dies leaves an old file behind and the
-   * scheduler still compacts. Env is the seam the tests use; the default is the shared gate directory.
+   * never looks stale, and pi-ed bounds the decline by age (15 min) - a pod that dies leaves an old file behind
+   * and the scheduler still compacts. Env is the seam the tests use; the default is the shared gate directory.
+   *
+   * One file per writer, because the read side is a prefix filter over the directory: a single shared file has
+   * many writers and one remover, so whichever bridge drained first would unlink the flag while another still
+   * held a person's turn (pi-ed, 2026-12-10). The basename carries this writer's session name so the skip row
+   * names the holder rather than just the fact, and the `human-pending` prefix is the whole contract.
    */
-  const humanPendingFile = () => process.env.PI_CHAT_HUMAN_PENDING_FILE || "/workspace/.pi/idle-compaction/human-pending";
+  const humanPendingDir = () => process.env.PI_CHAT_HUMAN_PENDING_DIR || "/workspace/.pi/idle-compaction";
+  const humanPendingFile = () => {
+    const override = process.env.PI_CHAT_HUMAN_PENDING_FILE;
+    if (override) return override;
+    // Unique per writer, which is the entire point of the split: `getSessionName()` is undefined until a session
+    // is titled, so a name alone can collide between two gateways that were never named - and the collision is
+    // the old bug, two writers with one remover. The pod name is always there, so it is always in the basename.
+    const clean = (value: string) => value.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "");
+    const who = [clean(pi.getSessionName?.() || ""), clean(hostname()).slice(0, 63)].filter(Boolean).join("-");
+    return join(humanPendingDir(), `human-pending.${who || "gateway"}`);
+  };
 
   function holdHumanPending(what: string) {
     try {
