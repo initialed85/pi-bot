@@ -22,8 +22,10 @@
  *
  * What this file does NOT do: it does not touch the bridge transport, the outbound HTTP contract's
  * existing fields, or the Workspace Events work. The bridge remains the only writer to Chat, and the
- * PI_CHAT_OUTBOUND_SPACES allowlist remains the real gate. A post held here is not lost; it is released
- * on the next human-origin turn.
+ * PI_CHAT_OUTBOUND_SPACES allowlist remains the real gate. A post that passes the gate goes into the
+ * outbox immediately and is sent by the bridge on its own clock - no human turn is required to release it.
+ * The figure rule no longer holds a post; it is an audit flag on the outbox record, so a reader can see
+ * which numbers a turn did not measure instead of trusting them.
  */
 
 /** Where the running turn came from. Read from the transcript, never from the model's description of it. */
@@ -249,7 +251,7 @@ export function corroborates(argsText: string): boolean {
 }
 
 export interface FigureVerdict {
-  /** True when the post may go out under the figure rule. */
+  /** True when the post carried figures this turn corroborated; an audit flag, never a send gate. */
   ok: boolean;
   /** Figures in the post that appear in this turn's own tool output. */
   matched: string[];
@@ -261,18 +263,20 @@ export interface FigureVerdict {
 }
 
 /**
- * checkFigures is the rule that would have stopped the `581` post.
+ * checkFigures is the rule that would have flagged the `581` post.
  *
- * A peer- or pulse-origin post is allowed to state a number only if that number was produced by a tool call
- * in the same turn. `mode`:
- *   - "hold"        (default) a peer-origin post with no figure at all is held too. In the 24h sample every
- *                     one of the 8 pulse-turn posts was prose that corrected an earlier claim, so prose is
- *                     not automatically safe.
- *   - "figures-only" only an unverified number holds the post; a numberless post goes.
- *   - "off"         the rule logs and permits (for measuring what it costs before believing it).
+ * A peer- or pulse-origin post should state a number only if that number was produced by a tool call in the
+ * same turn. `mode`:
+ *   - "strict"      (default) a peer-origin post with no figure at all is reported as not ok, and any
+ *                     figure it carries that this turn did not measure is listed as unverified. In the 24h
+ *                     sample every one of the 8 pulse-turn posts was prose that corrected an earlier claim,
+ *                     so prose is not automatically safe. The post goes out either way; "ok" is an audit
+ *                     flag on the record, never a hold.
+ *   - "figures-only" only an unverified number is reported as not ok; a numberless post passes.
+ *   - "off"         the rule is off; the verdict is informational.
  */
-export function checkFigures(input: { text: string; toolTexts: Iterable<string>; mode?: "hold" | "figures-only" | "off" }): FigureVerdict {
-  const mode = input.mode ?? "hold";
+export function checkFigures(input: { text: string; toolTexts: Iterable<string>; mode?: "strict" | "figures-only" | "off" }): FigureVerdict {
+  const mode = input.mode ?? "strict";
   const figures = figuresOf(input.text);
   const set = numberSet(input.toolTexts);
 
@@ -285,8 +289,10 @@ export function checkFigures(input: { text: string; toolTexts: Iterable<string>;
   if (unverified.length) {
     return { ok: false, matched, unverified, noFigures, reason: `${unverified.length} figure(s) not produced by this turn's tool output: ${unverified.slice(0, 6).join(", ")}` };
   }
+  // Either way the post goes out: the flag records what the record should carry, and the caller never
+  // blocks on it.
   if (noFigures) {
-    if (mode === "hold") return { ok: false, matched, unverified, noFigures, reason: "no figure in the post to check against this turn" };
+    if (mode === "strict") return { ok: false, matched, unverified, noFigures, reason: "no figure in the post to check against this turn" };
     return { ok: true, matched, unverified, noFigures, reason: "numberless post, permitted under figures-only" };
   }
   return { ok: true, matched, unverified, noFigures, reason: `${matched.length} figure(s) match this turn's tool output` };
@@ -427,28 +433,3 @@ export function figureRuleApplies(reason: Reason): boolean {
   return reason === "peer";
 }
 
-/**
- * How long a held post stays worth releasing, by the origin of the turn that made it.
- *
- * A hold is not a queue with no deadline: the only thing that releases one is a human-origin turn, and in the
- * pinned baseline window there was 1 human turn in 106. A day-long hold therefore delivers "before Ed decides
- * on warming", "he reads it tonight" and the rest of that class as a stale assertion *after* the decision it
- * was waiting for - the behaviour the gate exists to remove, just deferred. Peer- and pulse-origin claims about
- * those subjects die in hours, so their lifetime is 90 minutes; a scheduled job's finding stays relevant across
- * a day, so 6 hours; a figure a person asked for holds for the day. `overrides` is the operator's per-origin
- * knob, which is also what makes the lifetime short enough to test.
- */
-export function holdLifetimeMs(origin: Origin, overrides: Partial<Record<Origin, number>> = {}): number {
-  const fromEnv = overrides[origin];
-  if (Number.isFinite(fromEnv) && (fromEnv as number) > 0) return fromEnv as number;
-  if (origin === "peer" || origin === "pulse" || origin === "resume") return 90 * 60_000;
-  if (origin === "schedule") return 6 * 3600_000;
-  return 24 * 3600_000;
-}
-
-/**
- * How many held posts one human turn may release. Releasing every one of them is the burst this gate was built
- * to stop, arriving by the back door: nine held claims flushing onto a phone in a single turn is a worse
- * version of the thing we removed, so a turn takes the oldest three and the rest keep their own deadlines.
- */
-export const RELEASE_MAX_PER_TURN = 3;

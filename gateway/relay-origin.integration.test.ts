@@ -57,6 +57,7 @@ test("a checkpoint restatement does not re-decide who opened the run", async () 
   await gw!.drain();
 });
 
+
 test("a wake that lands on a human turn is marked mixed, and the person keeps their origin", async () => {
   await gw!.peerTurn("home-ops: the pin is wrong");
   const turn = (await gw!.api("/v1/turns/abcd1234ef567890")).json;
@@ -65,21 +66,20 @@ test("a wake that lands on a human turn is marked mixed, and the person keeps th
   // and the room no longer needs that demotion to stay quiet: `mixed` carries the decision.
   assert.equal(turn.origin, "human", `origin should say who opened the run: ${JSON.stringify(turn)}`);
   // An unprompted post from a mixed run still cannot claim the human pass - in a room there is no guarantee
-  // the block is for the person.
+  // the block is for the person. It is sent, flagged as machine work, not held.
   const posted = await gw!.post({
     space: "spaces/qi7VbgAAAAE",
     text: "prose with no measurement in it",
     reason: "human",
   });
-  assert.equal(posted.details.status, "held", `a mixed run's unprompted post is gated: ${posted.text}`);
+  assert.match(posted.text, /Queued/, `a mixed run's unprompted post is gated and sent: ${posted.text}`);
   assert.equal(posted.details.origin, "human", "the record keeps the measured origin rather than the gate's stand-in");
-  assert.match(posted.text, /gated as peer|machine wake/i, `and says which rule fired: ${posted.text}`);
-  // A held post is not claimable, so this reads the listing an operator would read. The hold must die on the
-  // machine clock (90 min), not wait a day behind the one human turn in a hundred this session gets.
-  const listing = await gw!.runCommand("chat-outbox");
-  assert.match(listing, /held /, `the held post is listed: ${listing}`);
-  assert.match(listing, /of 1h30/, `a mixed run's hold uses the machine lifetime: ${listing}`);
-  assert.match(listing, /machine wake/i, `and the record says why: ${listing}`);
+  assert.equal(posted.details.reason, "peer", "the reason is the measured gate's, not the self-reported human one");
+  assert.equal(posted.details.gateOrigin, "peer", "and the gate record says what it treated the run as");
+  assert.match(posted.details.note || "", /machine wake/i, `and says which rule fired: ${posted.details.note}`);
+  const items = await gw!.claimed();
+  assert.equal(items.length, 1, "a mixed run's post goes out now");
+  assert.equal(items[0].gateOrigin, "peer");
   await gw!.drain();
 });
 

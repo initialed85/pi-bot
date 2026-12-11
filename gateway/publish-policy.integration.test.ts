@@ -2,12 +2,12 @@
  * publish-policy.integration.test.ts - the gate, driven through the real extension.
  *
  * The unit tests prove the rules compute. This proves the rules are actually wired to `chat_post`: origin
- * comes from the running turn, a peer figure with nothing behind it is held instead of posted, a correction
- * lands in a thread, an identical retry collapses, and a human turn releases what was held.
+ * comes from the running turn, a peer figure with nothing behind it goes out flagged rather than held, a
+ * correction lands in a thread, and an identical retry collapses.
  *
  * It boots the real extension against a stub Pi (`outbox-harness.ts`), with no bridge and no Chat: the outbox
  * is the seam. GET /v1/outbox is what the bridge would have claimed, so "posted" here means "would have
- * reached Ed's phone", and "held" means "did not".
+ * reached Ed's phone". Nothing is held any more - a post that passes the gate is sent.
  *
  * Run: npm test
  */
@@ -38,25 +38,27 @@ describe("chat_post publish gate", () => {
   // that (an injection *inside* a run never fires agent_start, so an un-settled turn is a run still going).
   beforeEach(async () => {
     await gw.endRun();
+    await drain();
   });
 
-  it("holds a pulse-origin post whose figure this turn did not measure", async () => {
+  it("queues a pulse-origin post whose figure this turn did not measure, with the figures flag on it", async () => {
     await pulseTurn();
     const r = await post({ space: "spaces/sp1", text: "581 warm spends fleet-wide over 24h." });
-    assert.match(r.text, /Held in the outbox, NOT posted/);
-    assert.equal(r.details.status, "held");
+    assert.match(r.text, /Queued/);
+    assert.match(r.text, /not produced by this turn/);
     assert.equal(r.details.origin, "pulse");
     assert.equal(r.details.reason, "peer");
-    assert.deepEqual((await claimed()).length, 0, "a held post must never reach the bridge");
+    assert.deepEqual((await claimed()).length, 1, "an unverified figure does not hold the post");
   });
 
-  it("holds the same post even when the number exists in its own transcript grep", async () => {
-    // The 581 case exactly: a grep did print 581, but what it counted was the agent's own prose.
+  it("sends the same post even when the number exists in its own transcript grep, flagging it", async () => {
+    // The 581 case exactly: a grep did print 581, but what it counted was the agent's own prose, so the
+    // figure rule never sees it and the record says so.
     await pulseTurn();
     await measured("c1", "grep -c cache_warm /root/.pi/agent/sessions/--workspace-rooter--/2026-11-27.jsonl", "581");
     const r = await post({ space: "spaces/sp1", text: "581 warm spends." });
-    assert.equal(r.details.status, "held");
-    assert.match(r.details.holdReason, /not produced by this turn/);
+    assert.equal(r.details.queued, true);
+    assert.match(r.text, /not produced by this turn/);
   });
 
   it("posts a peer-origin figure the turn measured from a live process", async () => {
@@ -71,15 +73,12 @@ describe("chat_post publish gate", () => {
   });
 
   it("does not gate a human-origin turn", async () => {
-    // The two pulse posts held earlier in this file are still sitting in the outbox: this human turn is the
-    // moment they go out, so the claim returns them as well. That is the release rule, asserted below.
     await humanTurn("what is the warm spend count?");
     const r = await post({ space: "spaces/sp1", text: "The bar is 138,000 tokens for opus." });
     assert.match(r.text, /Queued|Posted/);
     const items = await claimed();
     const mine = items.find((i) => i.text === "The bar is 138,000 tokens for opus.");
     assert.equal(mine?.reason, "human", `expected a human post, got ${JSON.stringify(items.map((i) => `${i.reason}/${i.origin}`))}`);
-    assert.ok(items.filter((i) => i.reason === "peer").length >= 1, "the held posts from the pulse turns are released by this human turn");
   });
 
   it("collapses an identical retry aimed at a different space", async () => {
@@ -113,15 +112,15 @@ describe("chat_post publish gate", () => {
     assert.equal((await claimed()).length, 0);
   });
 
-  it("releases a held post when a human turn arrives", async () => {
+  it("sends a post as soon as the gate authorizes it, without waiting for a human turn", async () => {
     await pulseTurn();
-    const held = await post({ space: "spaces/sp1", text: "9 pods restarted, none of them verified." });
-    assert.equal(held.details.status, "held");
-    assert.equal((await claimed()).length, 0);
-    await humanTurn("anything I should know?");
+    const posted = await post({ space: "spaces/sp1", text: "9 pods restarted, none of them verified." });
+    assert.match(posted.text, /Queued/);
     const items = await claimed();
-    assert.equal(items.length, 1, "the hold is a delay, not a loss");
+    assert.equal(items.length, 1, "nothing waits for the next human turn");
     assert.equal(items[0].text, "9 pods restarted, none of them verified.");
+    await humanTurn("anything I should know?");
+    assert.equal((await claimed()).length, 0, "a human turn adds nothing to a queue that has already gone out");
   });
 
   it("refuses correction wording from a machine turn that names no target, then stops arguing", async () => {
@@ -156,31 +155,13 @@ describe("chat_post publish gate", () => {
     const items = await claimed();
     assert.equal(items.find((i) => i.text === text)?.thread, "spaces/sp1/threads/t88888", "the correction inherits the corrected post's thread from its outbox id alone");
   });
-  it("releases at most three held posts on one human turn, oldest first", async () => {
-    // Nine suppressed claims flushing onto a phone in a single turn is the burst this gate was built to stop,
-    // arriving by the back door, so a human turn takes three and the rest keep their own deadlines.
-    const texts = [1, 2, 3, 4].map((n) => `Hold cap check ${nextMarker()}: unmeasured claim number ${n}.`);
-    for (const text of texts) {
-      await pulseTurn();
-      const r = await post({ space: "spaces/sp1", text });
-      assert.equal(r.details.status, "held", text);
-    }
-    await humanTurn("what was waiting?");
-    const first = await claimed();
-    assert.equal(first.length, 3, `a human turn releases 3, got ${first.length}`);
-    assert.deepEqual(first.map((i) => i.text), texts.slice(0, 3), "oldest first");
-    await humanTurn("and the rest?");
-    const second = await claimed();
-    assert.equal(second.length, 1);
-    assert.equal(second[0].text, texts[3]);
-  });
-
   it("overrides a machine turn that claims reason human", async () => {
     await pulseTurn();
     const r = await post({ space: "spaces/sp1", reason: "human", text: "Deploy finished." });
-    // "Deploy finished." carries no figure, so under hold mode it is held; the point is it never became human.
+    // "Deploy finished." carries no figure, so the figure flag travels with it; the point is it never was human.
     assert.equal(r.details.reason, "peer");
     assert.equal(r.details.origin, "pulse");
-    assert.equal((await claimed()).length, 0);
+    const items = await claimed();
+    assert.equal(items.find((i) => i.text === "Deploy finished.")?.reason, "peer", "the recorded reason is the measured one");
   });
 });
