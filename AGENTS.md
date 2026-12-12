@@ -73,13 +73,16 @@ schedule; 36 posts, every one volunteering a `reason`, and the machine-origin on
   survivable. The outbox is journaled to `.local/outbox.jsonl`, so an outbox id, a message name and a thread
   all still resolve after `pi update --extensions` or a pod restart - until the entry falls out of the last 50
   or past the 7-day prune, after which only the Chat message name or the thread keep working.
-- A **hold lives as long as its claim**: 90 min for peer/pulse/resume, 6 h for a scheduled finding, 24 h for a
-  figure a person asked for, and one human turn releases the oldest 3 (`PI_CHAT_HOLD_MS_*`,
-  `PI_CHAT_RELEASE_MAX`). A day-long hold is delivered after the decision it was written for, because the only
-  thing that releases a hold is a human turn and this session gets one in a hundred turns. A **mixed** run -
-  a person's turn that a wake then rode - is gated as machine work and held on the machine clock, so a day is
-  never spent waiting behind it; the record keeps both, `origin` (measured) and `gateOrigin` (what the gate
-  used), so the audit trail does not lose who opened the run.
+- **Nothing waits for a human turn any more.** The gate stopped holding on 2026-12-03: a post it authorizes
+  goes to the outbox immediately and the bridge sends it on its own clock. What replaced the hold is an
+  **audit flag** - `checkFigures` writes `figures.matched`, `figures.unverified`, `noFigures` and a
+  `figureNote` onto the outbox entry, and the post goes out either way (`PI_CHAT_PEER_FIGURES=strict|figures-only|off`;
+  `hold` is still accepted as an alias of `strict`). `PI_CHAT_HOLD_MS_*`, `PI_CHAT_HOLD_TTL_MS` and
+  `PI_CHAT_RELEASE_MAX` are no longer read, and a pre-Dec-3 journal record with `status: "held"` restores as
+  queued. A **mixed** run - a person's turn that a wake then rode - is still gated as machine work; the record
+  keeps both, `origin` (measured) and `gateOrigin` (what the gate used), so the audit trail does not lose who
+  opened the run. Cost of the change, stated plainly: an unmeasured figure now reaches the phone instead of
+  waiting for a turn that may never come, and the only record that it was unmeasured is the entry itself.
 - An **identical body within 5 minutes** collapses into the earlier post, including a retry aimed at a
   different space. Rewording is not dedupe and is not meant to be. The window is journaled too, so it does not
   reopen when the gateway reloads.
@@ -88,7 +91,8 @@ schedule; 36 posts, every one volunteering a `reason`, and the machine-origin on
   auto-resume is never posted into a room, and neither is a run that mixed machine work with a person's
   message. The one exception is the direct message of the person whose own message is in that run: a DM has
   one reader, there is no audience to protect, and silence plus a glyph blaming a teammate is the worse
-  failure. If something needs saying from a machine turn, say it with `chat_post` and take the hold. The
+  failure. If something needs saying from a machine turn, say it with `chat_post` - it goes out at once and
+  carries the figure flag rather than a hold. The
   room cause was measured at 2026-12-01T03:53:58Z: Amy's room question (`cd71411570e1e483`) settled with 601
   characters of teammate-facing closure prose, because Pi merged her queued message into the run a home-ops
   wake had started.
@@ -101,17 +105,19 @@ schedule; 36 posts, every one volunteering a `reason`, and the machine-origin on
   re-labelled their turn as machine work. A wake that lands on a person's run marks it `mixed` and leaves
   `origin` alone; only an injection with no person in the run re-labels it.
 - **A restart costs a delay, not a post.** The outbox is replayed from `.local/outbox.jsonl`
-  (`PI_CHAT_OUTBOX_FILE`) at activation, so a hold keeps its clock and its origin across a reload. One thing is
-  deliberately not replayed: a post the bridge had claimed but never acked comes back **failed**, never
-  re-sent - that state cannot be told apart from a delivery whose ack died with the process, and a second
-  notification on a phone is worse than a retry that never happened. `/v1/state` reports
+  (`PI_CHAT_OUTBOX_FILE`) at activation, so a queued post keeps its id, origin and figure verdict across a
+  reload. One thing is deliberately not replayed: a post the bridge had claimed but never acked comes back
+  **failed**, never re-sent - that state cannot be told apart from a delivery whose ack died with the process,
+  and a second notification on a phone is worse than a retry that never happened. `/v1/state` reports
   `journal: {file, writable, records, restored}`, because a gateway that cannot write its journal keeps
-  working and quietly loses its holds.
+  working and quietly loses the dedupe window and the figure verdicts.
 
 `node --experimental-strip-types eval/publish-policy/replay.mjs --since=2026-11-29T20:53:00Z --until=2026-11-30T12:51:00Z`
-replays the pinned baseline window - 10 of 36 posts reach the phone (6 at once, 4 released later), 4 expire as
-stale, 21 are refused, 0 are duplicates, and no human-origin post is blocked; with the knobs set to the old
-behaviour all 36 go out, so every block is attributable to a rule here. Change a threshold here, in the policy
+replays the pinned baseline window. Measured 2026-12-10 against the no-hold gate (`figures=strict
+corrections=thread dedupe=300s`, 80 turns, 36 `chat_post` calls): **17 sent, 21 refused**, no dedupe collapse,
+and by turn origin `pulse 10/17`, `peer 11/18`, `human 0/1` blocked. The refusals are correction wording with
+nothing named, not holds - there are none left to expire. Re-run it before quoting those numbers: they move
+with the policy module. Change a threshold here, in the policy
 module, and the replay together. Pass a transcript path (or set `$PI_SESSION_FILE`) when it matters which session is
 being replayed: with neither, replay picks the **busiest** transcript rather than the newest file, because a
 `pi --mode json` probe from another agent leaves a 40 KB transcript that would otherwise shadow this window and report
