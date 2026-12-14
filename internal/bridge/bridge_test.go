@@ -1581,12 +1581,16 @@ func TestReplyGate_DMThreadAndInlineRouting(t *testing.T) {
 		name, answer, wantThread string
 		topLevel                 bool
 	}{
-		{name: "thread", answer: "THREAD", wantThread: ""},
-		// gateEvent's m1.thread-1 is a reply inside a real DM thread: it keeps that thread.
+		// gateEvent's m1.thread-1 is a reply inside a real DM thread: it keeps that thread, for
+		// either classifier answer - the THREAD token no longer yanks an in-thread conversation
+		// back to the root (Ed's test, 2026-12-14: "in a thread" in the message tripped the
+		// keyword and the answer landed at the root).
+		{name: "thread in a real thread", answer: "THREAD", wantThread: "spaces/test/threads/thread-1"},
 		{name: "inline in a real thread", answer: "INLINE", wantThread: "spaces/test/threads/thread-1"},
 		// Ed, 2026-12-14: a top-level DM message - Chat's synthetic per-message thread aside, where
 		// the message id is its own thread id - is answered at the DM root, not buried in a thread.
 		{name: "inline at the dm root", answer: "INLINE", wantThread: "", topLevel: true},
+		{name: "thread at the dm root", answer: "THREAD", wantThread: "", topLevel: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			gate := &fakeGate{answers: map[string]string{chatgate.FlowThreadRequest: test.answer}, errs: map[string]error{}}

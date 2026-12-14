@@ -1161,16 +1161,16 @@ func (b *Bridge) replyGate(ctx context.Context, ev *chatmsg.Event, message strin
 				// isTopLevel and not on the flow alone.
 				replyThread = ""
 			}
-		case "thread":
-			// ev.Thread is the DM's synthetic space thread. Empty means create a new Chat thread.
-			replyThread = ""
-		case "inline", "fallback-inline":
+		case "thread", "inline", "fallback-inline":
 			if isTopLevel(ev) {
-				// Ed, 2026-12-14: the same rule as rooms - a message is answered at the level it
-				// arrived. A top-level DM message carries Chat's synthetic per-message thread (the
-				// message id is its own thread id); answering inside it buried ordinary replies in a
-				// thread. An untagged 1:1 message belongs at the DM root. A reply inside a real DM
-				// thread keeps that thread, which is why this keys on isTopLevel.
+				// Ed, 2026-12-14: DMs answer at the level they arrived, the same rule as rooms. A
+				// top-level message carries Chat's synthetic per-message thread (the message id is
+				// its own thread id); answering inside it buried ordinary replies, so it goes to the
+				// DM root. A reply inside a real DM thread keeps that thread - including when the
+				// classifier answered THREAD, which used to yank an in-thread conversation back to
+				// the root: Ed's 07:34Z test message contained the word "thread", tripped the
+				// keyword, and the answer landed at the root instead of in the thread. The judgment
+				// no longer moves placement on either side; it is still logged for review.
 				replyThread = ""
 			}
 		}
