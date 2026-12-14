@@ -127,7 +127,9 @@ the next person's message pays for the reload inside the answering path, in fron
 is deliberately short. `Warm()` skips once it has succeeded, which is exactly why it cannot serve as the
 heartbeat; `KeepWarm()` clears that claim and asks again.
 
-In `enforce` mode, direct messages can be routed inline or into a new thread, and untagged messages
+In `enforce` mode, direct messages are answered at the level they arrived - a top-level 1:1 message is
+answered at the DM root rather than buried in Chat's synthetic per-message thread, while a reply inside a
+real DM thread keeps that thread - and untagged messages
 inside a group thread can be suppressed. An untagged group top-level message is ignored before any
 model call unless `PI_CHAT_GATE_ROOM_ROOT` says otherwise: `classify` (synonym: `enforce`) sends it to the
 separate `room-respond` classifier, which answers at the level the message arrived - a room root stays a
@@ -182,7 +184,8 @@ and seeding `{summary}` from the window did not move it either. The window ships
 the 403 ownership read that was dropping messages unseen, identity for people who have never tagged the
 app, and Pi answering a mention without having been shown the thread it was asked about.
 If the classifier cannot decide - transport failure, timeout after every attempt, or an answer that is
-not an exact token - a 1:1 message still gets the default inline route (it is addressed by construction)
+not an exact token - a 1:1 message still gets the default route (it is addressed by construction): the DM
+root when the message arrived top-level, its thread otherwise
 and a shared-thread message is left unanswered. A mention never reaches the gate, so tagging is always
 the way to force an answer. Do not enable `enforce` until dry-run logs have been reviewed.
 The prompts are embedded under `internal/chatgate/prompts/` and are intentionally kept identical to

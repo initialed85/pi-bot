@@ -1579,14 +1579,24 @@ func roomRootEvent() *chatmsg.Event {
 func TestReplyGate_DMThreadAndInlineRouting(t *testing.T) {
 	for _, test := range []struct {
 		name, answer, wantThread string
+		topLevel                 bool
 	}{
 		{name: "thread", answer: "THREAD", wantThread: ""},
-		{name: "inline", answer: "INLINE", wantThread: "spaces/test/threads/thread-1"},
+		// gateEvent's m1.thread-1 is a reply inside a real DM thread: it keeps that thread.
+		{name: "inline in a real thread", answer: "INLINE", wantThread: "spaces/test/threads/thread-1"},
+		// Ed, 2026-12-14: a top-level DM message - Chat's synthetic per-message thread aside, where
+		// the message id is its own thread id - is answered at the DM root, not buried in a thread.
+		{name: "inline at the dm root", answer: "INLINE", wantThread: "", topLevel: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			gate := &fakeGate{answers: map[string]string{chatgate.FlowThreadRequest: test.answer}, errs: map[string]error{}}
 			b := New(&fakeChat{}, &fakeGateway{}, Config{ReplyGateMode: "enforce", ReplyGate: gate}, nil)
-			got, suppress := b.replyGate(context.Background(), gateEvent(true, false), "hello")
+			ev := gateEvent(true, false)
+			if test.topLevel {
+				ev.MessageName = "spaces/test/messages/m1.m1"
+				ev.Thread = "spaces/test/threads/m1"
+			}
+			got, suppress := b.replyGate(context.Background(), ev, "hello")
 			if suppress || got != test.wantThread {
 				t.Fatalf("route=%q suppress=%v, want route=%q", got, suppress, test.wantThread)
 			}
@@ -1659,6 +1669,7 @@ func TestReplyGate_Fallbacks(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		dm           bool
+		topLevel     bool
 		wantSuppress bool
 		wantThread   string
 		wantAction   string
@@ -1666,6 +1677,7 @@ func TestReplyGate_Fallbacks(t *testing.T) {
 		// A 1:1 message is addressed by construction, so a failed classifier still gets the default
 		// route. In a shared thread an undecided message is silenced: tagging is the escape hatch.
 		{name: "dm classifier failure", dm: true, wantThread: "spaces/test/threads/thread-1", wantAction: "fallback-inline"},
+		{name: "dm classifier failure at the root", dm: true, topLevel: true, wantThread: "", wantAction: "fallback-inline"},
 		{name: "thread classifier failure", dm: false, wantSuppress: true, wantThread: "spaces/test/threads/thread-1", wantAction: "fallback-suppress"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -1676,7 +1688,12 @@ func TestReplyGate_Fallbacks(t *testing.T) {
 			var logs bytes.Buffer
 			logger := slog.New(slog.NewTextHandler(&logs, nil))
 			b := New(&fakeChat{}, &fakeGateway{}, Config{ReplyGateMode: "enforce", ReplyGate: gate, RequireMentionInRooms: false}, logger)
-			got, suppress := b.replyGate(context.Background(), gateEvent(test.dm, false), "hello")
+			ev := gateEvent(test.dm, false)
+			if test.topLevel {
+				ev.MessageName = "spaces/test/messages/m1.m1"
+				ev.Thread = "spaces/test/threads/m1"
+			}
+			got, suppress := b.replyGate(context.Background(), ev, "hello")
 			if suppress != test.wantSuppress || got != test.wantThread {
 				t.Fatalf("route=%q suppress=%v, want route=%q suppress=%v", got, suppress, test.wantThread, test.wantSuppress)
 			}

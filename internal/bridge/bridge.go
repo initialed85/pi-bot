@@ -1165,7 +1165,14 @@ func (b *Bridge) replyGate(ctx context.Context, ev *chatmsg.Event, message strin
 			// ev.Thread is the DM's synthetic space thread. Empty means create a new Chat thread.
 			replyThread = ""
 		case "inline", "fallback-inline":
-			// Keep the existing DM route: the bridge treats the DM space as its inline thread.
+			if isTopLevel(ev) {
+				// Ed, 2026-12-14: the same rule as rooms - a message is answered at the level it
+				// arrived. A top-level DM message carries Chat's synthetic per-message thread (the
+				// message id is its own thread id); answering inside it buried ordinary replies in a
+				// thread. An untagged 1:1 message belongs at the DM root. A reply inside a real DM
+				// thread keeps that thread, which is why this keys on isTopLevel.
+				replyThread = ""
+			}
 		}
 	}
 	return replyThread, false
