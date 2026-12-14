@@ -1757,7 +1757,11 @@ func TestConfigHonoursOperatorValuesThatHaveNoSentinel(t *testing.T) {
 	}
 }
 
-func TestRoomRootGateAnswersInANewThreadAndStaysSilentOnNo(t *testing.T) {
+// Ed's rule, 2026-12-14: an untagged room-root message is answered at the room root. Chat gives every
+// new room message a synthetic thread of its own; that thread is where a mention lands, not where an
+// unasked-for answer hides. Suppressed verdicts keep whatever thread came with the event - the route
+// is irrelevant when nothing is posted.
+func TestRoomRootGateAnswersAtTheRoomRootAndStaysSilentOnNo(t *testing.T) {
 	for _, test := range []struct {
 		name         string
 		thread       string
@@ -1765,9 +1769,7 @@ func TestRoomRootGateAnswersInANewThreadAndStaysSilentOnNo(t *testing.T) {
 		wantThread   string
 		wantSuppress bool
 	}{
-		// Chat gives a new room message its own thread, and the answer belongs in it so the room root
-		// stays clean. Only when no thread resource came with the event does the answer go root-level.
-		{name: "yes in the message's own thread", thread: "spaces/room/threads/root-thread", answer: "YES", wantThread: "spaces/room/threads/root-thread"},
+		{name: "yes at the room root", thread: "spaces/room/threads/root-thread", answer: "YES", wantThread: ""},
 		{name: "yes with no thread resource", thread: "spaces/room", answer: "YES", wantThread: ""},
 		{name: "no", thread: "spaces/room/threads/root-thread", answer: "NO", wantThread: "spaces/room/threads/root-thread", wantSuppress: true},
 		{name: "off prompt", thread: "spaces/room/threads/root-thread", answer: "YES probably", wantThread: "spaces/room/threads/root-thread", wantSuppress: true},
@@ -1800,6 +1802,62 @@ func TestRoomRootGateAnswersInANewThreadAndStaysSilentOnNo(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The routing rule in one place, per level a message can arrive at: a mention is answered in a thread;
+// an untagged message is answered at the level it arrived - the room root stays root, and a real thread
+// keeps that thread even when pi-chat has never spoken in it. The intrusion subtest is why the forward
+// branch keys on isTopLevel and not on the flow: room-respond answers both new roots and intrusions,
+// and only the first may move to the root.
+func TestReplyGate_RoutingMirrorsArrivalLevel(t *testing.T) {
+	t.Run("mention at the root answers in Chat's thread for it", func(t *testing.T) {
+		gate := &fakeGate{answers: map[string]string{chatgate.FlowRoomRespond: "YES"}, errs: map[string]error{}}
+		b := New(&fakeChat{}, &fakeGateway{}, Config{ReplyGateMode: "enforce", GateRoomRootMode: "enforce", ReplyGate: gate, RequireMentionInRooms: false}, nil)
+		ev := roomRootEvent()
+		// Production shape: finish() derives a synthetic per-message thread from the <id>.<id> name.
+		ev.Thread = "spaces/room/threads/root-msg"
+		ev.MessageName = "spaces/room/messages/root-msg.root-msg"
+		ev.Mentioned = true
+		got, suppress := b.replyGate(context.Background(), ev, ev.Prompt())
+		if suppress || got != "spaces/room/threads/root-msg" {
+			t.Fatalf("mention route=%q suppress=%v, want Chat's thread for the message", got, suppress)
+		}
+		if len(gate.calls) != 0 {
+			t.Fatalf("a mention must not spend a gate call: %+v", gate.calls)
+		}
+	})
+	t.Run("untagged inside a pi-chat thread stays in it", func(t *testing.T) {
+		conv := &fakeConversation{people: []Person{botPerson(), humanPerson("users/222", "owner@example.com")}, transcript: "[03:25] Owner: are you working today?"}
+		gate := &fakeGate{answers: map[string]string{chatgate.FlowShouldRespond: "YES"}, errs: map[string]error{}}
+		b := New(&fakeChat{ownedThreads: map[string]bool{}}, &fakeGateway{}, Config{
+			ReplyGateMode: "enforce", GateRoomRootMode: "enforce", ReplyGate: gate, Conversation: conv,
+			Allowlist: []string{"owner@example.com"}, RequireMentionInRooms: false,
+		}, nil)
+		ev := gateEvent(false, false) // m1.thread-1: a thread pi-chat has already spoken in
+		if !b.groupMessageEligible(context.Background(), ev) {
+			t.Fatal("a continuation was not eligible")
+		}
+		got, suppress := b.replyGate(context.Background(), ev, ev.Prompt())
+		if suppress || got != "spaces/test/threads/thread-1" {
+			t.Fatalf("route=%q suppress=%v, want the thread the message arrived in", got, suppress)
+		}
+	})
+	t.Run("untagged inside a stranger's thread stays in it", func(t *testing.T) {
+		conv := &fakeConversation{people: []Person{humanPerson("users/222", "owner@example.com")}, transcript: "[00:54] A: yeah\n[00:56] B: same here"}
+		gate := &fakeGate{answers: map[string]string{chatgate.FlowRoomRespond: "YES"}, errs: map[string]error{}}
+		b := New(&fakeChat{}, &fakeGateway{}, Config{
+			ReplyGateMode: "enforce", GateRoomRootMode: "enforce", ReplyGate: gate, Conversation: conv,
+			Allowlist: []string{"owner@example.com"}, RequireMentionInRooms: false,
+		}, nil)
+		ev := gateEvent(false, false)
+		if !b.groupMessageEligible(context.Background(), ev) {
+			t.Fatal("an intrusion decision was not eligible")
+		}
+		got, suppress := b.replyGate(context.Background(), ev, ev.Prompt())
+		if suppress || got != "spaces/test/threads/thread-1" {
+			t.Fatalf("route=%q suppress=%v: the room flow must not drag an in-thread answer to the root", got, suppress)
+		}
+	})
 }
 
 func TestRoomRootGateSeesWhatPiChatLastSaidInTheRoom(t *testing.T) {

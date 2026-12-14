@@ -285,7 +285,8 @@ with the window at 20 messages / 2500 chars (his brief, not the 12/1500 default)
 mode, in the order they matter:
 
 - An untagged room message that `room-respond` answers YES to is forwarded to Pi and answered where Chat
-  put it - in its own thread normally, at the room root only if Chat did not give it one.
+  put it - in its own thread normally, at the room root only if Chat did not give it one. *(Superseded
+  2026-12-14: an untagged message is now answered at the level it arrived - see the section below.)*
 - The mode is consulted at **two** sites in `groupMessageEligible`: new top-level messages, and threads
   pi-chat has never spoken in. Both previously returned `false` under `ignore`, which is why the fix
   mattered more than the flip.
@@ -421,3 +422,33 @@ long did it take") is answerable without them.
 `gate-logs.mjs` now merges that file with whatever the current pod's log still holds, log rows winning
 where the same decision appears in both because they carry the prompt text. A rollout-boundary review can
 therefore say what the gate did across a deploy instead of starting from the moment the new pod woke up.
+
+## 2026-12-14T03:35Z: untagged replies go back at the level they arrived
+
+Ed's routing rule, restated for the bridge: **@-mention → answered in a thread; untagged → answered at
+the level the message arrived** (in a thread → that thread; at the room root → the room root). The first
+half already held: a mention bypasses the gate and keeps `ev.Thread`, which for a root message is the
+synthetic per-message thread Chat derives from the `<id>.<id>` name. The second half did not: `finish()`
+gives *every* room message a synthetic thread, so "answer where Chat put it" meant an untagged root
+message's answer was buried in a thread nobody would open, while the room root - where the message was -
+stayed silent.
+
+The fix keys on `isTopLevel(ev)`, not on the flow. `room-respond` judges two different questions - a new
+root message *and* an intrusion into a thread pi-chat has never spoken in - and only the first may move
+to the root; an intruder answered at the room root would be shouting into a conversation it is not part
+of. The forward branch therefore clears the thread only when `isTopLevel` says the message arrived at
+the root.
+
+Two consequences worth stating:
+
+- The Pi-failure notice (`⚠️ Couldn't reach Pi`) now travels with the routed thread, so an error never
+  lands somewhere different from where the answer would have. `Bridge.reply` takes the thread as a
+  parameter; the slash-command path passes `ev.Thread` and is byte-for-byte unchanged.
+- Suppressed verdicts keep `ev.Thread` untouched - the route is irrelevant when nothing is posted, and
+  the decisions log still records the thread the message arrived in.
+
+Pinned by `TestReplyGate_RoutingMirrorsArrivalLevel` (mention → thread; pi-chat-thread continuation →
+same thread; stranger-thread intrusion → same thread), the updated
+`TestRoomRootGateAnswersAtTheRoomRootAndStaysSilentOnNo`, and end-to-end
+`TestHandleWorkspace_RoomAnswerGoesToTheRoomRoot` against the real `workspace_room_untagged.json`
+fixture. This supersedes the routing bullet in the 2026-11-26T06:09Z section above.

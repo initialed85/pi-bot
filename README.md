@@ -130,8 +130,9 @@ heartbeat; `KeepWarm()` clears that claim and asks again.
 In `enforce` mode, direct messages can be routed inline or into a new thread, and untagged messages
 inside a group thread can be suppressed. An untagged group top-level message is ignored before any
 model call unless `PI_CHAT_GATE_ROOM_ROOT` says otherwise: `classify` (synonym: `enforce`) sends it to the
-separate `room-respond` classifier, which answers in the thread Chat created for that message and only
-when it judges the message is something pi-chat is being asked about. `dry-run` consults the same
+separate `room-respond` classifier, which answers at the level the message arrived - a room root stays a
+root-level post, a message inside a thread stays in that thread - and only when it judges the message is
+something pi-chat is being asked about. `dry-run` consults the same
 classifier and logs the verdict without ever posting, so a room can be trialled without the trial itself
 becoming the noise.
 

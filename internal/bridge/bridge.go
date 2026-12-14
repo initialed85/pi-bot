@@ -678,7 +678,7 @@ func (b *Bridge) Handle(ctx context.Context, id string, data []byte) error {
 		if !b.allowed(ev) {
 			return nil
 		}
-		b.reply(ctx, ev, "That interaction type isn't wired up yet - talk to me in text.")
+		b.reply(ctx, ev, ev.Thread, "That interaction type isn't wired up yet - talk to me in text.")
 		return nil
 	case chatmsg.KindMessage:
 		return b.onMessage(ctx, ev)
@@ -1007,7 +1007,7 @@ func (b *Bridge) onMessage(ctx context.Context, ev *chatmsg.Event) error {
 	resp, err := b.gw.Prompt(ctx, req)
 	if err != nil {
 		b.log.Error("prompt failed", "turn", turnID, "err", err)
-		b.reply(ctx, ev, fmt.Sprintf("⚠️ Couldn't reach Pi: %v", err))
+		b.reply(ctx, ev, replyThread, fmt.Sprintf("⚠️ Couldn't reach Pi: %v", err))
 		return nil
 	}
 	if resp.Folded {
@@ -1153,9 +1153,12 @@ func (b *Bridge) replyGate(ctx context.Context, ev *chatmsg.Event, message strin
 		case "suppress", "fallback-suppress":
 			return replyThread, true
 		case "forward":
-			if flow == chatgate.FlowRoomRespond && (replyThread == "" || replyThread == ev.Space) {
-				// Chat normally gives a new room message its own thread, and the answer belongs there, so
-				// the room root stays clean. Only when it did not is the answer a root-level post.
+			if flow == chatgate.FlowRoomRespond && isTopLevel(ev) {
+				// Ed, 2026-12-14: an untagged message is answered at the level it arrived. A new room
+				// root message gets a root-level answer; Chat's synthetic per-message thread is where a
+				// mention lands, not where an answer hides. A message that arrived inside a real thread -
+				// including one pi-chat has never spoken in - keeps that thread, which is why this keys on
+				// isTopLevel and not on the flow alone.
 				replyThread = ""
 			}
 		case "thread":
@@ -2064,12 +2067,14 @@ func normalizeImageType(contentType string) string {
 	}
 }
 
-// reply posts a short direct answer (commands, refusals), used outside the turn watch.
-func (b *Bridge) reply(ctx context.Context, ev *chatmsg.Event, text string) {
+// reply posts a short direct answer (commands, refusals), used outside the turn watch. The thread is
+// passed in rather than read from ev so a routed answer's failure notice lands where the answer would
+// have: at the room root for an untagged top-level message (Ed, 2026-12-14), in ev.Thread elsewhere.
+func (b *Bridge) reply(ctx context.Context, ev *chatmsg.Event, thread, text string) {
 	if ev.Space == "" {
 		return
 	}
-	if _, err := b.chat.Post(ctx, text, chatapi.PostOpts{Space: ev.Space, Thread: ev.Thread, ClientID: clientID("ack-" + ev.MessageName)}); err != nil {
+	if _, err := b.chat.Post(ctx, text, chatapi.PostOpts{Space: ev.Space, Thread: thread, ClientID: clientID("ack-" + ev.MessageName)}); err != nil {
 		b.log.Error("reply failed", "space", ev.Space, "err", err)
 	}
 }

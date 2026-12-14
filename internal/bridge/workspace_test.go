@@ -252,10 +252,11 @@ func TestHandleWorkspace_GateJudgesTheLineAndPiGetsTheScaffold(t *testing.T) {
 	}
 }
 
-// TestHandleWorkspace_RoomAnswerLandsInItsOwnThread is the enforce behaviour Ed's routing policy asks
-// for: an untagged room message that the classifier judges worth answering is answered in the thread
-// Chat created for it, not bolted onto the room root.
-func TestHandleWorkspace_RoomAnswerLandsInItsOwnThread(t *testing.T) {
+// TestHandleWorkspace_RoomAnswerGoesToTheRoomRoot is the enforce behaviour Ed's routing policy asks
+// for: an untagged room-root message that the classifier judges worth answering is answered at the
+// room root - the level it arrived at - not buried in the synthetic thread Chat created for it.
+// A mention still answers in that thread; see TestReplyGate_RoutingMirrorsArrivalLevel.
+func TestHandleWorkspace_RoomAnswerGoesToTheRoomRoot(t *testing.T) {
 	gate := &fakeGate{answers: map[string]string{chatgate.FlowRoomRespond: "YES"}, errs: map[string]error{}}
 	b, chat, gw := listenerBridge(Config{
 		RequireMentionInRooms: true,
@@ -283,10 +284,11 @@ func TestHandleWorkspace_RoomAnswerLandsInItsOwnThread(t *testing.T) {
 	if text != "the door sensor last reported open at 04:12" {
 		t.Errorf("reply = %q", text)
 	}
-	// Chat threads a new room message with a thread named after itself, and the answer belongs in that
-	// thread - not at the room root, where it would read as commentary on whoever spoke last.
-	if opts.Thread != "spaces/AAAA1pNBS1A/threads/kQ7mZ2pXr1o" {
-		t.Errorf("reply thread = %q, want the thread Chat created for the message", opts.Thread)
+	// Ed, 2026-12-14: an untagged message is answered at the level it arrived. The fixture is a room
+	// root (message name kQ7mZ2pXr1o.kQ7mZ2pXr1o, synthetic thread derived from it), so the answer is
+	// a root-level post: empty thread.
+	if opts.Thread != "" {
+		t.Errorf("reply thread = %q, want the room root for an untagged root message", opts.Thread)
 	}
 	if opts.Space != "spaces/AAAA1pNBS1A" {
 		t.Errorf("reply space = %q", opts.Space)

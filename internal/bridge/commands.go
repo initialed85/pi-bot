@@ -23,30 +23,30 @@ func (b *Bridge) onCommand(ctx context.Context, ev *chatmsg.Event) error {
 
 	switch name {
 	case "help", "?":
-		b.reply(ctx, ev, b.helpText())
+		b.reply(ctx, ev, ev.Thread, b.helpText())
 		return nil
 	case "status", "state":
-		b.reply(ctx, ev, b.statusText(ctx))
+		b.reply(ctx, ev, ev.Thread, b.statusText(ctx))
 		return nil
 	case "commands", "skills":
-		b.reply(ctx, ev, b.commandsText(ctx))
+		b.reply(ctx, ev, ev.Thread, b.commandsText(ctx))
 		return nil
 	case "stop", "abort", "cancel", "esc":
 		if err := b.gw.Abort(ctx); err != nil {
-			b.reply(ctx, ev, fmt.Sprintf("⚠️ Couldn't abort: %v", err))
+			b.reply(ctx, ev, ev.Thread, fmt.Sprintf("⚠️ Couldn't abort: %v", err))
 			return nil
 		}
-		b.reply(ctx, ev, "⏹ Aborting the current run. Pi keeps its context; a new message starts a fresh turn.")
+		b.reply(ctx, ev, ev.Thread, "⏹ Aborting the current run. Pi keeps its context; a new message starts a fresh turn.")
 		return nil
 	case "steer", "interrupt":
 		if strings.TrimSpace(args) == "" {
-			b.reply(ctx, ev, "Usage: `/steer <text>` - pushes a correction into the run that is currently going.")
+			b.reply(ctx, ev, ev.Thread, "Usage: `/steer <text>` - pushes a correction into the run that is currently going.")
 			return nil
 		}
 		return b.promptNow(ctx, ev, args, "steer")
 	case "queue", "followup", "later":
 		if strings.TrimSpace(args) == "" {
-			b.reply(ctx, ev, "Usage: `/queue <text>` - waits until the current run finishes, then sends this.")
+			b.reply(ctx, ev, ev.Thread, "Usage: `/queue <text>` - waits until the current run finishes, then sends this.")
 			return nil
 		}
 		return b.promptNow(ctx, ev, args, "followUp")
@@ -54,10 +54,10 @@ func (b *Bridge) onCommand(ctx context.Context, ev *chatmsg.Event) error {
 		// Pass through to Pi, minus the leading slash.
 		trimmed := strings.TrimPrefix(ev.Command, "/")
 		if err := b.gw.Command(ctx, trimmed, args); err != nil {
-			b.reply(ctx, ev, fmt.Sprintf("⚠️ `%s` did not work: %v\n\n%s", ev.Command, err, "Only commands this session defines are available - see /commands."))
+			b.reply(ctx, ev, ev.Thread, fmt.Sprintf("⚠️ `%s` did not work: %v\n\n%s", ev.Command, err, "Only commands this session defines are available - see /commands."))
 			return nil
 		}
-		b.reply(ctx, ev, fmt.Sprintf("Ran `%s` in Pi. It does not produce a chat answer; send a message to talk to it.", ev.Command))
+		b.reply(ctx, ev, ev.Thread, fmt.Sprintf("Ran `%s` in Pi. It does not produce a chat answer; send a message to talk to it.", ev.Command))
 		return nil
 	}
 }
@@ -80,7 +80,7 @@ func (b *Bridge) promptNow(ctx context.Context, ev *chatmsg.Event, text, deliver
 	}
 	resp, err := b.gw.Prompt(ctx, req)
 	if err != nil {
-		b.reply(ctx, ev, fmt.Sprintf("⚠️ Couldn't reach Pi: %v", err))
+		b.reply(ctx, ev, ev.Thread, fmt.Sprintf("⚠️ Couldn't reach Pi: %v", err))
 		return nil
 	}
 	b.track(ctx, turnID, canonicalTurn(resp, turnID), ev)
